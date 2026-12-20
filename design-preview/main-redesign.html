@@ -1,0 +1,1522 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PopTrans 翻译工作台 · 设计预览</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --font-body:
+          "Segoe UI Variable Text", "Microsoft YaHei UI", "Microsoft YaHei",
+          "Segoe UI", sans-serif;
+        --font-mono:
+          "Cascadia Mono", "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+        --window-bg: #eef1f7;
+        --titlebar: #f8f9fc;
+        --pane-bg: #f4f6fb;
+        --surface: #ffffff;
+        --surface-2: #f1f3f9;
+        --control-raised: #ffffff;
+        --text: #1c2030;
+        --muted: #5d6378;
+        --faint: #7e859b;
+        --line: #e0e4ee;
+        --line-strong: #ccd2e1;
+        --accent: #5c49d7;
+        --accent-strong: #4937c0;
+        --accent-ink: #4d3bc5;
+        --accent-soft: #eeeafb;
+        --accent-border: #c8bff4;
+        --accent-button: #5b48d7;
+        --accent-button-hover: #4c3bc2;
+        --teal: #2c8ea1;
+        --green: #147a58;
+        --green-soft: #e2f4ed;
+        --amber: #a66813;
+        --amber-soft: #fff4df;
+        --focus: #7160ea;
+        --rail: #1a1e31;
+        --rail-deep: #141728;
+        --rail-text: #f4f2fb;
+        --rail-muted: #a9aec8;
+        --rail-line: rgba(255, 255, 255, 0.1);
+        --panel-shadow:
+          0 1px 2px rgba(19, 26, 48, 0.04),
+          0 15px 38px rgba(35, 43, 79, 0.06);
+        --button-shadow: 0 7px 18px rgba(83, 66, 199, 0.24);
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --window-bg: #0b0d15;
+        --titlebar: #0e111b;
+        --pane-bg: #10131e;
+        --surface: #171b2a;
+        --surface-2: #1d2233;
+        --control-raised: #252b40;
+        --text: #f0f1f8;
+        --muted: #a7aec5;
+        --faint: #7d859e;
+        --line: #282f45;
+        --line-strong: #3b435c;
+        --accent: #9e8fff;
+        --accent-strong: #b7abff;
+        --accent-ink: #c3b9ff;
+        --accent-soft: rgba(150, 132, 255, 0.14);
+        --accent-border: rgba(163, 146, 255, 0.44);
+        --accent-button: #7b68eb;
+        --accent-button-hover: #8b79f3;
+        --teal: #65cfe0;
+        --green: #65d9aa;
+        --green-soft: rgba(80, 207, 158, 0.12);
+        --amber: #f2bd6b;
+        --amber-soft: rgba(242, 189, 107, 0.12);
+        --focus: #b4a8ff;
+        --rail: #090c15;
+        --rail-deep: #06080f;
+        --rail-text: #f4f3fa;
+        --rail-muted: #939bb5;
+        --rail-line: rgba(255, 255, 255, 0.08);
+        --panel-shadow: 0 16px 38px rgba(0, 0, 0, 0.18);
+        --button-shadow: 0 8px 22px rgba(0, 0, 0, 0.3);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+      }
+
+      body {
+        overflow: hidden;
+        color: var(--text);
+        background: var(--window-bg);
+        font-family: var(--font-body);
+        font-size: 13px;
+        font-synthesis: none;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      button,
+      textarea,
+      input {
+        font: inherit;
+      }
+
+      button {
+        cursor: pointer;
+      }
+
+      button:focus-visible,
+      a:focus-visible,
+      textarea:focus-visible {
+        outline: 2px solid var(--focus);
+        outline-offset: 2px;
+      }
+
+      svg {
+        display: block;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      .window {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100vh;
+        min-width: 640px;
+        background: var(--window-bg);
+      }
+
+      /* ---------- Window chrome ---------- */
+
+      .titlebar {
+        display: flex;
+        flex: 0 0 52px;
+        align-items: center;
+        justify-content: space-between;
+        min-height: 52px;
+        padding: 0 13px 0 17px;
+        background: var(--titlebar);
+        border-bottom: 1px solid var(--line);
+      }
+
+      .titlebar-left,
+      .titlebar-right {
+        display: flex;
+        align-items: center;
+      }
+
+      .titlebar-left {
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .titlebar-right {
+        gap: 3px;
+      }
+
+      .titlebar-title {
+        color: var(--text);
+        font-size: 14px;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .titlebar-context {
+        padding-left: 10px;
+        color: var(--faint);
+        border-left: 1px solid var(--line);
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+
+      .engine-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 9px;
+        margin-right: 7px;
+        color: var(--green);
+        background: var(--green-soft);
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 650;
+        white-space: nowrap;
+      }
+
+      .engine-pill-dot {
+        width: 5px;
+        height: 5px;
+        background: currentColor;
+        border-radius: 50%;
+      }
+
+      .chrome-divider {
+        width: 1px;
+        height: 18px;
+        margin: 0 5px;
+        background: var(--line);
+      }
+
+      .chrome-btn {
+        display: grid;
+        place-items: center;
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        color: var(--muted);
+        background: transparent;
+        border: 0;
+        border-radius: 8px;
+        text-decoration: none;
+        transition:
+          color 140ms ease,
+          background 140ms ease;
+      }
+
+      .chrome-btn:hover {
+        color: var(--text);
+        background: var(--surface-2);
+      }
+
+      .chrome-btn svg {
+        width: 16px;
+        height: 16px;
+      }
+
+      /* ---------- Workspace ---------- */
+
+      .workspace {
+        display: flex;
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+
+      /* ---------- Slim icon rail ---------- */
+
+      .rail {
+        position: relative;
+        display: flex;
+        flex: 0 0 66px;
+        flex-direction: column;
+        align-items: center;
+        width: 66px;
+        padding: 19px 0 15px;
+        overflow: hidden;
+        background:
+          radial-gradient(
+            circle at 50% 0%,
+            rgba(143, 126, 255, 0.25),
+            transparent 24%
+          ),
+          linear-gradient(180deg, var(--rail), var(--rail-deep));
+      }
+
+      .rail::after {
+        position: absolute;
+        right: -76px;
+        bottom: 40px;
+        width: 170px;
+        height: 170px;
+        pointer-events: none;
+        content: "";
+        background: radial-gradient(
+          circle,
+          rgba(92, 191, 223, 0.11),
+          transparent 68%
+        );
+      }
+
+      .rail-brand {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        place-items: center;
+        width: 35px;
+        height: 35px;
+        color: #ffffff;
+        text-decoration: none;
+        background: linear-gradient(145deg, #9380ff, #5b45d5);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 11px;
+        box-shadow: 0 9px 22px rgba(72, 54, 187, 0.42);
+      }
+
+      .rail-brand svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      .rail-nav {
+        position: relative;
+        z-index: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        align-items: center;
+        margin-top: 27px;
+      }
+
+      .rail-btn {
+        position: relative;
+        display: grid;
+        place-items: center;
+        width: 40px;
+        height: 40px;
+        padding: 0;
+        color: var(--rail-muted);
+        background: transparent;
+        border: 0;
+        border-radius: 11px;
+        text-decoration: none;
+        transition:
+          color 140ms ease,
+          background 140ms ease;
+      }
+
+      .rail-btn svg {
+        width: 18px;
+        height: 18px;
+        stroke-width: 1.8;
+      }
+
+      .rail-btn:hover {
+        color: var(--rail-text);
+        background: rgba(255, 255, 255, 0.06);
+      }
+
+      .rail-btn.is-active {
+        color: #ffffff;
+        background: rgba(158, 141, 255, 0.17);
+      }
+
+      .rail-btn.is-active::before {
+        position: absolute;
+        top: 11px;
+        bottom: 11px;
+        left: -13px;
+        width: 3px;
+        content: "";
+        background: #a99bff;
+        border-radius: 0 3px 3px 0;
+        box-shadow: 0 0 12px rgba(169, 155, 255, 0.62);
+      }
+
+      .rail-spacer {
+        flex: 1 1 auto;
+      }
+
+      .rail-status {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        place-items: center;
+        width: 34px;
+        height: 34px;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--rail-line);
+        border-radius: 50%;
+      }
+
+      .rail-dot {
+        width: 7px;
+        height: 7px;
+        background: #5fe0a6;
+        border-radius: 50%;
+        box-shadow: 0 0 0 4px rgba(95, 224, 166, 0.13);
+      }
+
+      /* ---------- Main pane ---------- */
+
+      .pane {
+        display: flex;
+        flex: 1 1 auto;
+        flex-direction: column;
+        min-width: 0;
+        background: var(--pane-bg);
+      }
+
+      .workbench-area {
+        display: flex;
+        flex: 1 1 auto;
+        flex-direction: column;
+        gap: 13px;
+        width: 100%;
+        max-width: 1120px;
+        min-height: 0;
+        padding: 20px 28px 19px;
+        margin: 0 auto;
+      }
+
+      .page-intro {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 20px;
+        padding: 0 2px;
+      }
+
+      .page-intro h1 {
+        margin: 0;
+        font-size: 21px;
+        font-weight: 690;
+        line-height: 1.25;
+        letter-spacing: -0.03em;
+      }
+
+      .page-intro p {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .privacy-chip {
+        display: inline-flex;
+        flex: 0 0 auto;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 9px;
+        margin-bottom: 1px;
+        color: var(--green);
+        background: var(--green-soft);
+        border-radius: 999px;
+        font-size: 10.5px;
+        font-weight: 620;
+        white-space: nowrap;
+      }
+
+      .privacy-chip svg {
+        width: 11px;
+        height: 11px;
+        stroke-width: 2;
+      }
+
+      /* ---------- Two-panel workbench ---------- */
+
+      .workbench-grid {
+        display: grid;
+        flex: 1 1 auto;
+        grid-template-columns: minmax(0, 1fr) 38px minmax(0, 1fr);
+        column-gap: 3px;
+        min-height: 0;
+      }
+
+      .panel {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        min-height: 0;
+        overflow: hidden;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 16px;
+        box-shadow: var(--panel-shadow);
+      }
+
+      .target-panel {
+        position: relative;
+      }
+
+      .target-panel::before {
+        position: absolute;
+        inset: 0 0 auto;
+        height: 2px;
+        content: "";
+        background: linear-gradient(
+          90deg,
+          transparent,
+          var(--accent) 28%,
+          var(--teal) 72%,
+          transparent
+        );
+        opacity: 0.62;
+      }
+
+      .panel-head {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 14px 15px 9px;
+      }
+
+      .panel-title-group {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        min-width: 0;
+      }
+
+      .panel-label {
+        color: var(--text);
+        font-size: 13.5px;
+        font-weight: 670;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+      }
+
+      .target-panel .panel-label {
+        color: var(--accent-ink);
+      }
+
+      .lang-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 7px;
+        color: var(--muted);
+        background: var(--surface-2);
+        border-radius: 6px;
+        font-size: 10px;
+        font-weight: 570;
+        white-space: nowrap;
+      }
+
+      .lang-chip svg {
+        width: 10px;
+        height: 10px;
+        color: var(--accent);
+      }
+
+      .panel-actions {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 5px;
+      }
+
+      .ghost-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 28px;
+        padding: 0 8px;
+        color: var(--muted);
+        background: var(--surface-2);
+        border: 1px solid transparent;
+        border-radius: 8px;
+        font-size: 10.5px;
+        font-weight: 560;
+        white-space: nowrap;
+        transition:
+          color 140ms ease,
+          background 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .ghost-btn svg {
+        width: 12px;
+        height: 12px;
+        stroke-width: 1.8;
+      }
+
+      .ghost-btn:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--control-raised);
+        border-color: var(--line-strong);
+      }
+
+      .ghost-btn:disabled {
+        cursor: default;
+        opacity: 0.4;
+      }
+
+      .icon-btn {
+        display: grid;
+        place-items: center;
+        width: 29px;
+        height: 29px;
+        padding: 0;
+        color: var(--muted);
+        background: var(--surface-2);
+        border: 1px solid transparent;
+        border-radius: 8px;
+        transition:
+          color 140ms ease,
+          background 140ms ease,
+          border-color 140ms ease;
+      }
+
+      .icon-btn svg {
+        width: 14px;
+        height: 14px;
+        stroke-width: 1.8;
+      }
+
+      .icon-btn:hover:not(:disabled) {
+        color: var(--text);
+        background: var(--control-raised);
+        border-color: var(--line-strong);
+      }
+
+      .icon-btn:disabled {
+        cursor: default;
+        opacity: 0.35;
+      }
+
+      .elapsed {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 7px;
+        color: var(--faint);
+        background: var(--surface-2);
+        border-radius: 6px;
+        font-family: var(--font-mono);
+        font-size: 9.5px;
+        font-weight: 500;
+        white-space: nowrap;
+      }
+
+      .elapsed svg {
+        width: 10px;
+        height: 10px;
+      }
+
+      .editor-wrap,
+      .result-wrap {
+        position: relative;
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow: auto;
+      }
+
+      .editor-wrap {
+        display: flex;
+      }
+
+      .source-input {
+        display: block;
+        width: 100%;
+        height: 100%;
+        padding: 5px 17px 15px;
+        color: var(--text);
+        background: transparent;
+        border: 0;
+        outline: 0;
+        resize: none;
+        font-family: var(--font-body);
+        font-size: 15px;
+        line-height: 1.8;
+        letter-spacing: 0.002em;
+        scrollbar-color: var(--line-strong) transparent;
+        scrollbar-width: thin;
+      }
+
+      .source-input::placeholder {
+        color: var(--faint);
+      }
+
+      .result-wrap {
+        padding: 5px 18px 17px;
+        overflow-y: auto;
+        scrollbar-color: var(--line-strong) transparent;
+        scrollbar-width: thin;
+      }
+
+      .result-text {
+        color: var(--text);
+        font-size: 15px;
+        font-weight: 500;
+        line-height: 1.88;
+        white-space: pre-wrap;
+        word-break: break-word;
+        user-select: text;
+      }
+
+      .empty-box {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        min-height: 150px;
+        padding: 16px;
+        text-align: center;
+      }
+
+      .empty-icon {
+        display: grid;
+        place-items: center;
+        width: 42px;
+        height: 42px;
+        color: var(--accent);
+        background: var(--accent-soft);
+        border-radius: 13px;
+      }
+
+      .empty-icon svg {
+        width: 20px;
+        height: 20px;
+        stroke-width: 1.8;
+      }
+
+      .empty-box h3 {
+        margin: 12px 0 0;
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 640;
+      }
+
+      .empty-box p {
+        margin: 5px 0 0;
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.55;
+      }
+
+      .loading-box {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding-top: 4px;
+      }
+
+      .loading-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 11.5px;
+      }
+
+      .spinner {
+        width: 14px;
+        height: 14px;
+        border: 2px solid var(--accent-soft);
+        border-top-color: var(--accent);
+        border-radius: 50%;
+        animation: spin 760ms linear infinite;
+      }
+
+      .skeleton {
+        height: 10px;
+        background: linear-gradient(
+          90deg,
+          var(--surface-2),
+          var(--accent-soft),
+          var(--surface-2)
+        );
+        background-size: 200% 100%;
+        border-radius: 5px;
+        animation: shimmer 1.5s ease-in-out infinite;
+      }
+
+      .skeleton:nth-child(2) {
+        width: 92%;
+      }
+
+      .skeleton:nth-child(3) {
+        width: 78%;
+      }
+
+      .skeleton:nth-child(4) {
+        width: 48%;
+      }
+
+      .panel-foot {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 47px;
+        padding: 8px 12px 8px 14px;
+        background: var(--surface-2);
+        border-top: 1px solid var(--line);
+      }
+
+      .source-foot {
+        flex-wrap: wrap;
+      }
+
+      .shortcut-hints {
+        display: flex;
+        flex: 1 1 auto;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 5px 10px;
+        color: var(--faint);
+        font-size: 10px;
+        white-space: nowrap;
+      }
+
+      .shortcut-hints span {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .shortcut-hints kbd {
+        padding: 3px 5px;
+        color: var(--muted);
+        background: var(--control-raised);
+        border: 1px solid var(--line);
+        border-bottom: 2px solid var(--line-strong);
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 9px;
+        font-weight: 600;
+        line-height: 1;
+      }
+
+      .foot-right {
+        display: flex;
+        flex: 0 0 auto;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 9px;
+        margin-left: auto;
+      }
+
+      .char-count {
+        color: var(--faint);
+        font-size: 10px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+
+      .translate-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 33px;
+        padding: 0 13px;
+        color: #ffffff;
+        background: var(--accent-button);
+        border: 0;
+        border-radius: 9px;
+        box-shadow: var(--button-shadow);
+        font-size: 11.5px;
+        font-weight: 640;
+        white-space: nowrap;
+        transition:
+          background 140ms ease,
+          opacity 140ms ease,
+          transform 100ms ease;
+      }
+
+      .translate-btn svg {
+        width: 13px;
+        height: 13px;
+        stroke-width: 2;
+      }
+
+      .translate-btn:hover:not(:disabled) {
+        background: var(--accent-button-hover);
+      }
+
+      .translate-btn:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+
+      .translate-btn:disabled {
+        cursor: default;
+        box-shadow: none;
+        opacity: 0.42;
+      }
+
+      .target-foot {
+        justify-content: space-between;
+        padding-left: 16px;
+      }
+
+      .offline-note {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--muted);
+        font-size: 10px;
+        white-space: nowrap;
+      }
+
+      .offline-note svg {
+        width: 11px;
+        height: 11px;
+        color: var(--accent);
+        stroke-width: 1.9;
+      }
+
+      .model-chip {
+        color: var(--faint);
+        font-size: 9.5px;
+        white-space: nowrap;
+      }
+
+      /* ---------- Center bridge ---------- */
+
+      .bridge {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 0;
+      }
+
+      .bridge::before {
+        position: absolute;
+        top: 25px;
+        bottom: 25px;
+        left: 50%;
+        width: 1px;
+        content: "";
+        background: linear-gradient(
+          180deg,
+          transparent,
+          var(--line-strong) 18%,
+          var(--line-strong) 82%,
+          transparent
+        );
+      }
+
+      .bridge-badge {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        place-items: center;
+        width: 35px;
+        height: 35px;
+        color: var(--accent);
+        background: var(--surface);
+        border: 1px solid var(--line-strong);
+        border-radius: 50%;
+        box-shadow: 0 4px 14px rgba(35, 43, 79, 0.08);
+      }
+
+      .bridge-badge svg {
+        width: 15px;
+        height: 15px;
+        stroke-width: 1.8;
+      }
+
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+
+      @keyframes shimmer {
+        0% {
+          background-position: 200% 0;
+        }
+        100% {
+          background-position: -200% 0;
+        }
+      }
+
+      /* ---------- Responsive ---------- */
+
+      @media (max-width: 900px) {
+        .workbench-area {
+          padding-right: 22px;
+          padding-left: 22px;
+        }
+      }
+
+      @media (max-width: 780px) {
+        .rail {
+          flex-basis: 58px;
+          width: 58px;
+        }
+
+        .rail-btn.is-active::before {
+          left: -9px;
+        }
+
+        .workbench-area {
+          gap: 11px;
+          padding: 16px 17px 15px;
+        }
+
+        .page-intro h1 {
+          font-size: 19px;
+        }
+
+        .page-intro p {
+          font-size: 11.5px;
+        }
+
+        .privacy-chip {
+          display: none;
+        }
+
+        .workbench-grid {
+          grid-template-columns: minmax(0, 1fr) 32px minmax(0, 1fr);
+          column-gap: 1px;
+        }
+
+        .bridge-badge {
+          width: 30px;
+          height: 30px;
+        }
+
+        .panel-head {
+          padding-right: 11px;
+          padding-left: 11px;
+        }
+
+        .panel-label {
+          font-size: 12.5px;
+        }
+
+        .ghost-btn {
+          width: 28px;
+          padding: 0;
+          justify-content: center;
+        }
+
+        .ghost-btn .btn-label {
+          display: none;
+        }
+
+        .source-input {
+          padding-right: 13px;
+          padding-left: 13px;
+          font-size: 14px;
+        }
+
+        .result-wrap {
+          padding-right: 14px;
+          padding-left: 14px;
+        }
+
+        .result-text {
+          font-size: 14px;
+        }
+
+        .panel-foot {
+          padding-right: 9px;
+          padding-left: 10px;
+        }
+
+        .source-foot .shortcut-hints span:nth-child(2) {
+          display: none;
+        }
+      }
+
+      @media (max-width: 680px) {
+        .page-intro {
+          align-items: flex-start;
+        }
+
+        .workbench-grid {
+          grid-template-columns: minmax(0, 1fr);
+          grid-template-rows: minmax(0, 1fr) 30px minmax(0, 1fr);
+        }
+
+        .bridge::before {
+          top: 50%;
+          right: 24px;
+          bottom: auto;
+          left: 24px;
+          width: auto;
+          height: 1px;
+          background: linear-gradient(
+            90deg,
+            transparent,
+            var(--line-strong),
+            transparent
+          );
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" aria-hidden="true" style="position: absolute">
+      <symbol id="i-languages" viewBox="0 0 24 24">
+        <path d="m5 8 6 6" />
+        <path d="m4 14 6-6 2-3" />
+        <path d="M2 5h12" />
+        <path d="M7 2h1" />
+        <path d="m22 22-5-10-5 10" />
+        <path d="M14 18h6" />
+      </symbol>
+      <symbol id="i-sparkles" viewBox="0 0 24 24">
+        <path d="m12 3-1.7 4.6L5.7 9.3l4.6 1.7L12 15.6l1.7-4.6 4.6-1.7-4.6-1.7L12 3Z" />
+        <path d="m19 15-.8 2.2L16 18l2.2.8L19 21l.8-2.2L22 18l-2.2-.8L19 15Z" />
+      </symbol>
+      <symbol id="i-image" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="2.5" />
+        <circle cx="8.5" cy="9.5" r="1.5" />
+        <path d="m21 15-4.5-4.5L7 20" />
+      </symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24">
+        <path d="M4 7h16" />
+        <path d="M9 7V4h6v3" />
+        <path d="m6 7 1 13h10l1-13" />
+        <path d="M10 11v5M14 11v5" />
+      </symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <rect x="9" y="9" width="11" height="11" rx="2" />
+        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+      </symbol>
+      <symbol id="i-check" viewBox="0 0 24 24">
+        <path d="m5 12 4 4L19 6" />
+      </symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3 2" />
+      </symbol>
+      <symbol id="i-lock" viewBox="0 0 24 24">
+        <rect x="5" y="10" width="14" height="10" rx="2" />
+        <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+      </symbol>
+      <symbol id="i-swap" viewBox="0 0 24 24">
+        <path d="m16 3 4 4-4 4" />
+        <path d="M20 7H4" />
+        <path d="m8 21-4-4 4-4" />
+        <path d="M4 17h16" />
+      </symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24">
+        <path d="M5 12h14" />
+        <path d="m13 6 6 6-6 6" />
+      </symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24">
+        <path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h7M15 18h5" />
+        <circle cx="16" cy="6" r="2" />
+        <circle cx="8" cy="12" r="2" />
+        <circle cx="13" cy="18" r="2" />
+      </symbol>
+      <symbol id="i-maximize" viewBox="0 0 24 24">
+        <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+        <path d="M21 8V5a2 2 0 0 0-2-2h-3" />
+        <path d="M3 16v3a2 2 0 0 0 2 2h3" />
+        <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+      </symbol>
+      <symbol id="i-close" viewBox="0 0 24 24">
+        <path d="M18 6 6 18M6 6l12 12" />
+      </symbol>
+    </svg>
+
+    <div class="window">
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <span class="titlebar-title">文本翻译</span>
+          <span class="titlebar-context">PopTrans</span>
+        </div>
+        <div class="titlebar-right">
+          <span class="engine-pill" title="翻译引擎就绪 · GPU 加速 · 12 线程">
+            <span class="engine-pill-dot" aria-hidden="true"></span>
+            引擎就绪
+          </span>
+          <span class="chrome-divider" aria-hidden="true"></span>
+          <button class="chrome-btn" type="button" aria-label="最大化或还原" title="最大化或还原">
+            <svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-maximize"></use>
+            </svg>
+          </button>
+          <button class="chrome-btn" type="button" aria-label="关闭窗口" title="关闭窗口">
+            <svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-close"></use>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside class="rail" aria-label="PopTrans 主导航">
+          <a class="rail-brand" href="main-redesign.html" title="PopTrans · 文本翻译" aria-label="PopTrans 文本翻译">
+            <svg fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <use href="#i-languages"></use>
+            </svg>
+          </a>
+          <nav class="rail-nav" aria-label="主导航">
+            <button class="rail-btn is-active" type="button" title="文本翻译" aria-label="文本翻译" aria-current="page">
+              <svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-languages"></use>
+              </svg>
+            </button>
+            <button class="rail-btn" id="railPickImage" type="button" title="图片 OCR" aria-label="导入图片 OCR">
+              <svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-image"></use>
+              </svg>
+            </button>
+            <a class="rail-btn" href="settings-redesign.html" title="设置" aria-label="打开设置">
+              <svg fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <use href="#i-settings"></use>
+              </svg>
+            </a>
+          </nav>
+          <div class="rail-spacer"></div>
+          <span class="rail-status" title="翻译引擎就绪 · GPU 加速 · 12 线程">
+            <span class="rail-dot" aria-hidden="true"></span>
+            <span class="sr-only">翻译引擎就绪</span>
+          </span>
+        </aside>
+
+        <main class="pane">
+          <div class="workbench-area">
+            <header class="page-intro">
+              <div>
+                <h1>翻译工作台</h1>
+                <p>输入或粘贴文本，自动识别中英文并互译。</p>
+              </div>
+              <span class="privacy-chip">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <use href="#i-lock"></use>
+                </svg>
+                文本仅在本机处理
+              </span>
+            </header>
+
+            <div class="workbench-grid">
+              <section class="panel source-panel" aria-labelledby="sourceLabel">
+                <header class="panel-head">
+                  <div class="panel-title-group">
+                    <span class="panel-label" id="sourceLabel">原文</span>
+                    <span class="lang-chip" id="sourceLangChip">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-sparkles"></use>
+                      </svg>
+                      自动检测
+                    </span>
+                  </div>
+                  <div class="panel-actions">
+                    <input id="imageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" hidden />
+                    <button class="ghost-btn" id="pickImageBtn" type="button" title="导入图片并识别文字">
+                      <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-image"></use>
+                      </svg>
+                      <span class="btn-label">图片 OCR</span>
+                    </button>
+                    <button class="ghost-btn" id="clearBtn" type="button" title="清空内容">
+                      <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-trash"></use>
+                      </svg>
+                      <span class="btn-label">清空</span>
+                    </button>
+                  </div>
+                </header>
+
+                <div class="editor-wrap">
+                  <textarea
+                    id="sourceInput"
+                    class="source-input"
+                    aria-label="原文"
+                    spellcheck="false"
+                    placeholder="输入需要翻译的文本，或直接粘贴 / 拖拽图片…"
+                  >A good interface gets out of the way and helps people focus on their work.
+
+PopTrans keeps translation fast, private, and close at hand.</textarea>
+                </div>
+
+                <footer class="panel-foot source-foot">
+                  <div class="shortcut-hints">
+                    <span><kbd>Enter</kbd> 翻译</span>
+                    <span><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 换行</span>
+                  </div>
+                  <div class="foot-right">
+                    <span class="char-count" id="charCount"></span>
+                    <button class="translate-btn" id="translateBtn" type="button">
+                      <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-arrow"></use>
+                      </svg>
+                      翻译
+                    </button>
+                  </div>
+                </footer>
+              </section>
+
+              <div class="bridge" aria-hidden="true">
+                <span class="bridge-badge" title="自动双向互译">
+                  <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                    <use href="#i-swap"></use>
+                  </svg>
+                </span>
+              </div>
+
+              <section class="panel target-panel" aria-labelledby="targetLabel">
+                <header class="panel-head">
+                  <div class="panel-title-group">
+                    <span class="panel-label" id="targetLabel">译文</span>
+                    <span class="lang-chip" id="targetLangChip">中文</span>
+                  </div>
+                  <div class="panel-actions">
+                    <span class="elapsed" id="elapsedBadge">
+                      <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-clock"></use>
+                      </svg>
+                      0.32 s
+                    </span>
+                    <button class="icon-btn" id="copyBtn" type="button" title="复制译文" aria-label="复制译文">
+                      <svg id="copyIcon" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <use href="#i-copy"></use>
+                      </svg>
+                    </button>
+                  </div>
+                </header>
+
+                <div class="result-wrap" id="resultWrap" aria-live="polite">
+                  <div class="result-text" id="resultText">好的界面不会喧宾夺主，而是帮助人们专注于手头的工作。
+
+PopTrans 让翻译保持快速、私密，并且触手可及。</div>
+                </div>
+
+                <footer class="panel-foot target-foot">
+                  <span class="offline-note">
+                    <svg fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <use href="#i-lock"></use>
+                    </svg>
+                    本机离线生成
+                  </span>
+                  <span class="model-chip">Hy-MT3 · GPU</span>
+                </footer>
+              </section>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <script>
+      const root = document.documentElement
+      const params = new URLSearchParams(window.location.search)
+      const theme = params.get("theme")
+      if (theme === "dark") root.dataset.theme = "dark"
+
+      const sampleSource =
+        "A good interface gets out of the way and helps people focus on their work.\n\nPopTrans keeps translation fast, private, and close at hand."
+      const sampleTranslation =
+        "好的界面不会喧宾夺主，而是帮助人们专注于手头的工作。\n\nPopTrans 让翻译保持快速、私密，并且触手可及。"
+
+      const sourceInput = document.getElementById("sourceInput")
+      const charCount = document.getElementById("charCount")
+      const translateBtn = document.getElementById("translateBtn")
+      const clearBtn = document.getElementById("clearBtn")
+      const copyBtn = document.getElementById("copyBtn")
+      const copyIcon = document.getElementById("copyIcon")
+      const resultWrap = document.getElementById("resultWrap")
+      const sourceLangChip = document.getElementById("sourceLangChip")
+      const targetLangChip = document.getElementById("targetLangChip")
+      const elapsedBadge = document.getElementById("elapsedBadge")
+      const imageFileInput = document.getElementById("imageFileInput")
+      let currentTranslation = sampleTranslation
+      let loadingTimer = null
+
+      function isChinese(text) {
+        const cjk = (text.match(/[\u3400-\u9fff]/g) || []).length
+        const total = text.replace(/\s/g, "").length
+        return total > 0 && cjk / total > 0.3
+      }
+
+      function syncInputState() {
+        const value = sourceInput.value
+        charCount.textContent = `${value.length} 字符`
+        translateBtn.disabled = !value.trim()
+        clearBtn.disabled = !value && !currentTranslation
+      }
+
+      function showEmpty() {
+        currentTranslation = ""
+        copyBtn.disabled = true
+        elapsedBadge.hidden = true
+        resultWrap.innerHTML = `
+          <div class="empty-box">
+            <span class="empty-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <use href="#i-languages"></use>
+              </svg>
+            </span>
+            <h3>译文会出现在这里</h3>
+            <p>输入或粘贴文本，按 Enter 开始本地翻译。</p>
+          </div>`
+        syncInputState()
+      }
+
+      function renderTranslation(text) {
+        currentTranslation = text
+        copyBtn.disabled = false
+        elapsedBadge.hidden = false
+        resultWrap.innerHTML = ""
+        const result = document.createElement("div")
+        result.className = "result-text"
+        result.id = "resultText"
+        result.textContent = text
+        resultWrap.append(result)
+      }
+
+      function showLoading() {
+        copyBtn.disabled = true
+        elapsedBadge.hidden = true
+        resultWrap.innerHTML = `
+          <div class="loading-box" role="status" aria-live="polite">
+            <span class="loading-label"><span class="spinner" aria-hidden="true"></span>正在本机翻译…</span>
+            <span class="skeleton"></span>
+            <span class="skeleton"></span>
+            <span class="skeleton"></span>
+          </div>`
+      }
+
+      function translate() {
+        const text = sourceInput.value.trim()
+        if (!text) return
+        clearTimeout(loadingTimer)
+        const toChinese = !isChinese(text)
+        targetLangChip.textContent = toChinese ? "中文" : "English"
+        showLoading()
+        loadingTimer = setTimeout(() => {
+          if (text === sampleSource) {
+            renderTranslation(sampleTranslation)
+          } else if (toChinese) {
+            renderTranslation(
+              "这是一段界面预览译文。接入本地模型后，这里会显示真实的离线翻译结果。",
+            )
+          } else {
+            renderTranslation(
+              "This is a preview translation. The real offline result will be generated by the local model.",
+            )
+          }
+          elapsedBadge.lastChild.textContent = " 0.28 s"
+        }, 420)
+      }
+
+      function insertNewline() {
+        const start = sourceInput.selectionStart ?? sourceInput.value.length
+        const end = sourceInput.selectionEnd ?? start
+        sourceInput.setRangeText("\n", start, end, "end")
+      }
+
+      sourceInput.addEventListener("input", () => {
+        syncInputState()
+        if (!sourceInput.value.trim()) {
+          clearTimeout(loadingTimer)
+          showEmpty()
+        }
+      })
+
+      sourceInput.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) {
+          return
+        }
+        if (event.ctrlKey || event.metaKey) {
+          event.preventDefault()
+          insertNewline()
+          syncInputState()
+          return
+        }
+        if (event.shiftKey || event.altKey) return
+        event.preventDefault()
+        translate()
+      })
+
+      translateBtn.addEventListener("click", translate)
+
+      clearBtn.addEventListener("click", () => {
+        clearTimeout(loadingTimer)
+        sourceInput.value = ""
+        targetLangChip.textContent = "中文"
+        syncInputState()
+        showEmpty()
+        sourceInput.focus()
+      })
+
+      copyBtn.addEventListener("click", async () => {
+        if (!currentTranslation) return
+        try {
+          await navigator.clipboard.writeText(currentTranslation)
+        } catch {
+          // Clipboard permissions vary in local previews; the copied state still demonstrates feedback.
+        }
+        copyIcon.innerHTML = '<use href="#i-check"></use>'
+        setTimeout(() => {
+          copyIcon.innerHTML = '<use href="#i-copy"></use>'
+        }, 1300)
+      })
+
+      function openImagePicker() {
+        imageFileInput.click()
+      }
+      document.getElementById("pickImageBtn").addEventListener("click", openImagePicker)
+      document.getElementById("railPickImage").addEventListener("click", openImagePicker)
+      imageFileInput.addEventListener("change", () => {
+        const file = imageFileInput.files?.[0]
+        if (!file) return
+        sourceInput.value = `【图片 OCR 预览】${file.name}\n接入真实应用后，这里会填入从图片识别出的文字。`
+        targetLangChip.textContent = "中文"
+        syncInputState()
+        showEmpty()
+        imageFileInput.value = ""
+      })
+
+      syncInputState()
+      copyBtn.disabled = !currentTranslation
+      elapsedBadge.lastChild.textContent = " 0.32 s"
+    </script>
+  </body>
+</html>
