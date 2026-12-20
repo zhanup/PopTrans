@@ -98,6 +98,70 @@ func TestServerPortDefaultsForLegacySettings(t *testing.T) {
 	}
 }
 
+func TestSettingsHotkeyDefaultsForLegacySettings(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(
+		filepath.Join(dir, "settings.json"),
+		[]byte(`{"hotkey":"<ctrl>+<alt>+q","theme":"system"}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.MainWindowHotkey != Default.MainWindowHotkey {
+		t.Fatalf("main window hotkey = %q, want %q", loaded.MainWindowHotkey, Default.MainWindowHotkey)
+	}
+	if loaded.MainWindowHotkeyDisplay != Default.MainWindowHotkeyDisplay {
+		t.Fatalf("main window hotkey display = %q, want %q", loaded.MainWindowHotkeyDisplay, Default.MainWindowHotkeyDisplay)
+	}
+}
+
+func TestSettingsHotkeySettingRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Default
+	cfg.MainWindowHotkey = "<ctrl>+<shift>+s"
+	cfg.MainWindowHotkeyDisplay = "Ctrl+Shift+S"
+	if err := Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.MainWindowHotkey != cfg.MainWindowHotkey {
+		t.Fatalf("main window hotkey = %q, want %q", loaded.MainWindowHotkey, cfg.MainWindowHotkey)
+	}
+	if loaded.MainWindowHotkeyDisplay != cfg.MainWindowHotkeyDisplay {
+		t.Fatalf("main window hotkey display = %q, want %q", loaded.MainWindowHotkeyDisplay, cfg.MainWindowHotkeyDisplay)
+	}
+}
+
+func TestLegacySettingsHotkeyMigratesToMainWindowHotkey(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(
+		filepath.Join(dir, "settings.json"),
+		[]byte(`{"settings_hotkey":"<ctrl>+<shift>+m","settings_hotkey_display":"Ctrl+Shift+M"}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.MainWindowHotkey != "<ctrl>+<shift>+m" || loaded.MainWindowHotkeyDisplay != "Ctrl+Shift+M" {
+		t.Fatalf("migrated hotkey = %q/%q", loaded.MainWindowHotkey, loaded.MainWindowHotkeyDisplay)
+	}
+	if loaded.TargetLanguage != "auto" || loaded.TranslationProvider != "local" {
+		t.Fatalf("translation defaults = %q/%q", loaded.TargetLanguage, loaded.TranslationProvider)
+	}
+}
+
 func TestServerPortSettingRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Default
@@ -485,4 +549,3 @@ func TestCpuThreadsAndResidentIdleSettings(t *testing.T) {
 		t.Fatalf("oversized cpu_threads should clamp to %d, got %d", MaxCpuThreads, high.CpuThreads)
 	}
 }
-

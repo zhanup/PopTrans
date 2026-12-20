@@ -21,16 +21,49 @@ type Client struct {
 }
 
 type Health struct {
-	Status           string         `json:"status"`
-	TranslatorReady  bool           `json:"translator_ready"`
-	TranslatorStatus string         `json:"translator_status"`
-	OCRLoaded        bool           `json:"ocr_loaded"`
-	DeviceInfo       map[string]any `json:"device_info,omitempty"`
+	Status             string              `json:"status"`
+	TranslatorReady    bool                `json:"translator_ready"`
+	TranslatorStatus   string              `json:"translator_status"`
+	OCRLoaded          bool                `json:"ocr_loaded"`
+	DeviceInfo         map[string]any      `json:"device_info,omitempty"`
+	Provider           string              `json:"provider,omitempty"`
+	ModelMissing       bool                `json:"model_missing,omitempty"`
+	SupportedLanguages []SupportedLanguage `json:"supported_languages,omitempty"`
+}
+
+type SupportedLanguage struct {
+	Code        string `json:"code"`
+	Name        string `json:"name"`
+	EnglishName string `json:"english_name"`
+}
+
+type ModelInfo struct {
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+	Active    bool   `json:"active"`
+	Installed bool   `json:"installed,omitempty"`
+}
+
+type ModelDownloadStatus struct {
+	State    string `json:"state"`
+	Progress int    `json:"progress"`
+	Message  string `json:"message,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type ModelCatalog struct {
+	Provider         string              `json:"provider"`
+	Models           []ModelInfo         `json:"models"`
+	ActiveModel      string              `json:"active_model"`
+	RecommendedModel ModelInfo           `json:"recommended_model"`
+	Download         ModelDownloadStatus `json:"download"`
 }
 
 type chatRequest struct {
-	Messages []chatMessage `json:"messages"`
-	Stream   bool          `json:"stream"`
+	Messages   []chatMessage `json:"messages"`
+	Stream     bool          `json:"stream"`
+	TargetLang string        `json:"target_lang,omitempty"`
 }
 
 type chatMessage struct {
@@ -108,7 +141,50 @@ func (c *Client) Health(ctx context.Context) (Health, error) {
 	return health, nil
 }
 
+func (c *Client) Models(ctx context.Context) (ModelCatalog, error) {
+	var catalog ModelCatalog
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v1/models", nil)
+	if err != nil {
+		return catalog, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return catalog, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return catalog, fmt.Errorf("models status: %s body: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&catalog); err != nil {
+		return catalog, err
+	}
+	return catalog, nil
+}
+
+func (c *Client) StartModelDownload(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v1/models/download", bytes.NewReader([]byte("{}")))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return fmt.Errorf("model download status: %s body: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
 func (c *Client) Translate(ctx context.Context, text string) (string, error) {
+	return c.TranslateWithTarget(ctx, text, "")
+}
+
+func (c *Client) TranslateWithTarget(ctx context.Context, text, targetLang string) (string, error) {
 	startedAt := time.Now()
 	log.Printf("backend translate request start: chars=%d preview=%q", len(text), previewText(text, 120))
 	payload := chatRequest{
@@ -116,7 +192,8 @@ func (c *Client) Translate(ctx context.Context, text string) (string, error) {
 			Role:    "user",
 			Content: text,
 		}},
-		Stream: false,
+		Stream:     false,
+		TargetLang: strings.TrimSpace(targetLang),
 	}
 
 	body, err := json.Marshal(payload)

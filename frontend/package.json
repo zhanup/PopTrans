@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node tests/textareaKeys.test.js && node tests/windowKeys.test.js"
   },
   "devDependencies": {
     "vite": "^7.0.0"

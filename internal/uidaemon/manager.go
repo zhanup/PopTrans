@@ -29,6 +29,10 @@ const (
 	EventHotkeyResume = 5
 	// EventWakeBackend requests the host to ensure the AI backend is running.
 	EventWakeBackend = 6
+	// EventOpenSettings asks the host to open the independent settings window.
+	EventOpenSettings = 7
+	// EventMinimizeMain asks the host to minimize the main workbench window.
+	EventMinimizeMain = 8
 
 	processQueryLimitedInformation = 0x1000
 	stillActive                    = 259
@@ -226,6 +230,21 @@ func (m *Manager) ensureCallback() error {
 	m.callbackTok = token
 	m.mu.Unlock()
 	return nil
+}
+
+// CallbackCredentials returns the authenticated host callback address. It is
+// also passed to the independent settings-window process so its configuration
+// saves and hotkey-recording pauses reach the same host instance.
+func (m *Manager) CallbackCredentials() (string, string, error) {
+	if err := m.ensureCallback(); err != nil {
+		return "", "", err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.callbackURL == "" || m.callbackTok == "" {
+		return "", "", errors.New("ui callback server unavailable")
+	}
+	return m.callbackURL, m.callbackTok, nil
 }
 
 func (m *Manager) currentClient() (*Client, error) {

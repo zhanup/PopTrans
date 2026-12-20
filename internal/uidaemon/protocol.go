@@ -11,16 +11,18 @@ import (
 )
 
 const (
-	EndpointHealth        = "/health"
-	EndpointShowSettings  = "/show/settings"
-	EndpointShowTranslate = "/show/translate"
-	EndpointShowResult    = "/show/result"
-	EndpointHide          = "/hide"
-	EndpointShutdown      = "/shutdown"
-	EndpointNotifyHidden      = "/notify/hidden"
-	EndpointNotifyConfig      = "/notify/config-saved"
-	EndpointNotifyHotkeyHold  = "/notify/hotkey-hold"
-	EndpointNotifyWakeBackend = "/notify/wake-backend"
+	EndpointHealth             = "/health"
+	EndpointShowSettings       = "/show/settings"
+	EndpointShowTranslate      = "/show/translate"
+	EndpointShowResult         = "/show/result"
+	EndpointHide               = "/hide"
+	EndpointShutdown           = "/shutdown"
+	EndpointNotifyHidden       = "/notify/hidden"
+	EndpointNotifyConfig       = "/notify/config-saved"
+	EndpointNotifyHotkeyHold   = "/notify/hotkey-hold"
+	EndpointNotifyWakeBackend  = "/notify/wake-backend"
+	EndpointNotifyOpenSettings = "/notify/open-settings"
+	EndpointNotifyMinimizeMain = "/notify/minimize-main"
 
 	headerToken = "X-PopTrans-Token"
 )

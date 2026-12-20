@@ -1,7 +1,11 @@
 import "./styles.css"
+import "./redesign.css"
+import { resolveTextareaEnterAction } from "./textareaKeys.js"
+import { resolveGlobalEscapeAction } from "./windowKeys.js"
 import {
   createIcons,
   ArrowLeft,
+  ArrowRight,
   ArrowRightLeft,
   Check,
   CheckCheck,
@@ -12,18 +16,23 @@ import {
   Download,
   FileText,
   Globe,
+  History,
   ImageUp,
   Keyboard,
   Languages,
   Link,
+  LockKeyhole,
   Maximize2,
   Minimize2,
+  Minus,
   Monitor,
   MonitorUp,
   Moon,
   Network,
   Power,
   RotateCcw,
+  Search,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Sun,
@@ -36,6 +45,7 @@ import {
   OCRImage,
   SaveConfig,
   SetHotkeyRecording,
+  ShowTranslate,
   State,
   Translate,
 } from "../wailsjs/go/wailsui/App"
@@ -43,6 +53,7 @@ import {
   EventsOn,
   WindowCenter,
   WindowIsMaximised,
+  WindowMinimise,
   WindowSetDarkTheme,
   WindowSetLightTheme,
   WindowSetSize,
@@ -55,6 +66,7 @@ const app = document.querySelector("#app")
 
 const icons = {
   ArrowLeft,
+  ArrowRight,
   ArrowRightLeft,
   Check,
   CheckCheck,
@@ -65,18 +77,23 @@ const icons = {
   Download,
   FileText,
   Globe,
+  History,
   ImageUp,
   Keyboard,
   Languages,
   Link,
+  LockKeyhole,
   Maximize2,
   Minimize2,
+  Minus,
   Monitor,
   MonitorUp,
   Moon,
   Network,
   Power,
   RotateCcw,
+  Search,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Sun,
@@ -105,8 +122,58 @@ let startupWindowSized = false
 let mainWindowSized = false
 let startupDismissed = false
 let resultShowTimestamp = 0
+let filePickerPending = false
+let filePickerPendingTimer = null
+let saveStateHideTimer = null
+let historyEntries = []
+let historyQuery = ""
 
 const MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024
+const SETTINGS_TABS = ["appearance", "shortcuts", "language", "models", "startup", "server"]
+const FALLBACK_LANGUAGES = [
+  ["zh", "中文"],
+  ["en", "英语"],
+  ["vi", "越南语"],
+  ["ja", "日语"],
+  ["tr", "土耳其语"],
+  ["ko", "韩语"],
+  ["th", "泰语"],
+  ["it", "意大利语"],
+  ["id", "印度尼西亚语"],
+  ["ms", "马来语"],
+  ["tl", "菲律宾语"],
+  ["hi", "印地语"],
+  ["zh-hant", "繁体中文"],
+  ["fr", "法语"],
+  ["es", "西班牙语"],
+  ["de", "德语"],
+  ["pt", "葡萄牙语"],
+  ["ru", "俄语"],
+  ["ar", "阿拉伯语"],
+  ["pl", "波兰语"],
+  ["cs", "捷克语"],
+  ["nl", "荷兰语"],
+  ["km", "高棉语"],
+  ["my", "缅甸语"],
+  ["fa", "波斯语"],
+  ["gu", "古吉拉特语"],
+  ["ur", "乌尔都语"],
+  ["te", "泰卢固语"],
+  ["mr", "马拉地语"],
+  ["he", "希伯来语"],
+  ["bn", "孟加拉语"],
+  ["ta", "泰米尔语"],
+  ["uk", "乌克兰语"],
+  ["bo", "藏语"],
+  ["kk", "哈萨克语"],
+  ["mn", "蒙古语"],
+  ["ug", "维吾尔语"],
+  ["yue", "粤语"],
+]
+const previewTabParam = new URLSearchParams(window.location.search).get("tab")
+let activeSettingsTab = SETTINGS_TABS.includes(previewTabParam)
+  ? previewTabParam
+  : "appearance"
 
 function emptyManualTranslateState() {
   return {
@@ -117,6 +184,7 @@ function emptyManualTranslateState() {
     error: "",
     elapsedText: "",
     notice: "",
+    inputMode: "text",
   }
 }
 
@@ -124,6 +192,8 @@ let state = {
   mode: "translate", // "translate" | "settings" | "result"
   active_tab: "translate", // "translate" | "settings"
   settings_open: false,
+  settingsDialogOpen: false,
+  settings_window: false,
   startup_loading: false,
   startup_status: "正在启动本地服务...",
   startup_error: "",
@@ -131,6 +201,8 @@ let state = {
   config: {
     hotkey: "<ctrl>+<alt>+q",
     hotkey_display: "Ctrl+Alt+Q",
+    main_window_hotkey: "<ctrl>+<alt>+s",
+    main_window_hotkey_display: "Ctrl+Alt+S",
     ocr_enabled: false,
     ocr_hotkey: "<ctrl>+<alt>+e",
     ocr_hotkey_display: "Ctrl+Alt+E",
@@ -144,6 +216,13 @@ let state = {
     launch_at_login: false,
     model_download_source: "modelscope",
     model_download_base_url: "",
+    target_language: "auto",
+    selection_target_language: "",
+    translation_provider: "local",
+    local_model: "",
+    api_base_url: "",
+    api_key: "",
+    api_model: "",
   },
   health: {},
   manualTranslate: emptyManualTranslateState(),
@@ -156,10 +235,8 @@ function bindStateEvents() {
     const prevMode = state.mode
     const prevSignature = resultSignature
     const prevStartupLoading = Boolean(state.startup_loading)
-    const prevStartupStatus = state.startup_status
     const nextMode = next.mode || state.mode
 
-    // When startup finishes or user manually opens settings/translate tab, clear dismissed status
     if (!next.startup_loading || next.settings_open) {
       startupDismissed = false
     }
@@ -177,9 +254,12 @@ function bindStateEvents() {
       startup_error: next.startup_error || "",
     }
 
-    if (nextMode !== prevMode && (nextMode === "settings" || nextMode === "translate")) {
-      state.active_tab = nextMode
+    // Production uses the independent settings window; the in-page dialog
+    // exists only for Vite/browser previews without the Wails bridge.
+    if (nextMode === "settings" && !window.go?.wailsui?.App) {
+      state.settingsDialogOpen = true
     }
+    if (nextMode === "result") state.settingsDialogOpen = false
 
     const nextTheme = state.config?.theme
     if (nextTheme !== activeTheme) {
@@ -187,6 +267,27 @@ function bindStateEvents() {
     }
 
     if (startupDismissed && state.startup_loading) {
+      return
+    }
+
+    // The workbench stays mounted while the settings dialog opens/closes.
+    // Opening settings must not rebuild the page or wipe the current text.
+    if (
+      (nextMode === "settings" || nextMode === "translate") &&
+      windowShown &&
+      document.querySelector(".pt-app")
+    ) {
+      if (nextMode === "settings") {
+        if (
+          !window.go?.wailsui?.App &&
+          !document.querySelector("#settingsDialog")?.open
+        ) {
+          openSettingsDialog()
+        }
+      } else if (prevMode === "settings" && state.settingsDialogOpen) {
+        closeSettingsDialog({ restoreTheme: false, notifyHost: false })
+      }
+      updateEngineIndicators()
       return
     }
 
@@ -219,7 +320,7 @@ function bindStateEvents() {
     }
 
     // Main window (translate/settings) updates status badge & banner in place without wiping inputs
-    if (!document.querySelector("#engineState")) {
+    if (!document.querySelector(".pt-app")) {
       render({ forceShow: false })
       return
     }
@@ -244,10 +345,8 @@ async function loadState() {
       health: loaded.health || state.health,
       result: loaded.result || {},
       mode: loaded.mode || state.mode,
-      active_tab:
-        loaded.mode === "settings" || loaded.mode === "translate"
-          ? loaded.mode
-          : state.active_tab,
+      active_tab: "translate",
+      settingsDialogOpen: false,
     }
   } catch (error) {
     state = {
@@ -274,24 +373,50 @@ function previewState() {
       },
     }
   }
-  if (modeParam === "settings") {
+  if (modeParam === "settings" || modeParam === "settings-window") {
+    const standalone = modeParam === "settings-window"
     return {
       ...state,
-      mode: "settings",
-      active_tab: "settings",
-      health: { translator_ready: true },
+      mode: standalone ? "settings" : "translate",
+      active_tab: "translate",
+      settingsDialogOpen: !standalone,
+      settings_window: standalone,
+      health: {
+        translator_ready: true,
+        device_info: {
+          configured: "auto",
+          actual: "gpu",
+          gpu_layers: -1,
+          configured_threads: 0,
+          threads: 12,
+        },
+      },
     }
   }
   return {
     ...state,
     mode: "translate",
     active_tab: "translate",
-    health: { translator_ready: true },
+    settingsDialogOpen: false,
+    health: {
+      translator_ready: true,
+      device_info: {
+        configured: "auto",
+        actual: "gpu",
+        gpu_layers: -1,
+        configured_threads: 0,
+        threads: 12,
+      },
+    },
     manualTranslate: {
       sourceText: "PopTrans provides fast and offline translation.",
       translatedText: "PopTrans 提供快速且完全离线的翻译服务。",
       isLoading: false,
+      ocrLoading: false,
       error: "",
+      elapsedText: "",
+      notice: "",
+      inputMode: "text",
     },
   }
 }
@@ -313,6 +438,9 @@ function render(options = {}) {
     renderStartup()
   } else if (state.mode === "result") {
     renderResult()
+  } else if (state.settings_window) {
+    renderSettingsWindow()
+    createIcons({ icons, attrs: { "stroke-width": 1.8 } })
   } else {
     renderMainWindow()
     createIcons({ icons, attrs: { "stroke-width": 1.8 } })
@@ -375,15 +503,24 @@ function renderResult() {
           </button>
         </div>
       </header>
+      <div class="result-language-bar">
+        <span class="result-language-label"><i data-lucide="languages"></i>目标语言</span>
+        <select id="resultTargetLanguage" class="result-language-select" title="翻译目标语言" aria-label="翻译目标语言"></select>
+      </div>
       <div class="result-content" id="resultContent"></div>
     </main>
   `
-    document.querySelector("#closeBtn").addEventListener("click", closeWindow)
+    document.querySelector("#closeBtn").addEventListener("click", closeResultWindow)
     document.querySelector("#copyBtn").addEventListener("click", () => {
       const textToCopy =
         document.querySelector("#copyBtn")?.dataset?.copyText || ""
       copyResult(textToCopy, "#copyStatus", "#copyBtn")
     })
+    document
+      .querySelector("#resultTargetLanguage")
+      ?.addEventListener("change", (event) => {
+        retranslateResultLanguage(event.currentTarget.value)
+      })
     createIcons({ icons, attrs: { "stroke-width": 1.8 } })
   }
 
@@ -423,6 +560,25 @@ function renderResult() {
   if (copyStatus) {
     copyStatus.textContent = ""
     copyStatus.className = "result-copy-status"
+  }
+  const targetLanguageSelect = document.querySelector("#resultTargetLanguage")
+  if (targetLanguageSelect) {
+    const effectiveLanguage =
+      state.config?.selection_target_language ||
+      state.config?.target_language ||
+      "auto"
+    const languageKey = supportedLanguageOptions()
+      .map((item) => item.code)
+      .join(",")
+    if (targetLanguageSelect.dataset.languageKey !== languageKey) {
+      targetLanguageSelect.dataset.languageKey = languageKey
+      targetLanguageSelect.innerHTML = renderLanguageOptions(effectiveLanguage)
+    }
+    if (document.activeElement !== targetLanguageSelect) {
+      targetLanguageSelect.value = effectiveLanguage
+    }
+    targetLanguageSelect.disabled = isLoading || !hasSource
+    targetLanguageSelect.title = `翻译目标语言：${languageLabel(effectiveLanguage)}`
   }
 
   if (hasError) {
@@ -466,6 +622,53 @@ function renderResult() {
   requestAnimationFrame(fitResultWindow)
 }
 
+// Change the target language directly in the selected-text popup, save it as
+// the shared target language, and immediately retranslate the captured text.
+async function retranslateResultLanguage(target) {
+  const source = String(state.result?.source || "").trim()
+  if (!source || state.result?.loading) return
+  const next = ["auto"].includes(target) || supportedLanguageOptions().some((item) => item.code === target)
+    ? target
+    : "auto"
+  const previousConfig = state.config
+  state.config = {
+    ...state.config,
+    target_language: next,
+    selection_target_language: "",
+  }
+  state.result = {
+    ...state.result,
+    loading: true,
+    result: "",
+    error: "",
+    elapsed_ms: 0,
+  }
+  renderResult()
+  try {
+    await SaveConfig(state.config)
+    const synced = await State()
+    if (synced.config) state.config = synced.config
+    if (synced.health) state.health = synced.health
+    const response = await Translate(source)
+    state.result = {
+      ...state.result,
+      source,
+      result: String(response?.result || "").trim(),
+      error: "",
+      loading: false,
+      elapsed_ms: Number(response?.elapsed_ms) || 0,
+    }
+  } catch (error) {
+    state.config = previousConfig
+    state.result = {
+      ...state.result,
+      loading: false,
+      error: readableError(error),
+    }
+  }
+  renderResult()
+}
+
 function isFailureStatusText(text) {
   if (!text || text.includes("正在重试") || text.includes("断点续传")) {
     return false
@@ -481,14 +684,41 @@ function isFailureStatusText(text) {
   )
 }
 
+function activeTranslationProvider() {
+  const fromHealth = String(state.health?.provider || "").toLowerCase()
+  if (fromHealth === "api" || fromHealth === "local") return fromHealth
+  return state.config?.translation_provider === "api" ? "api" : "local"
+}
+
+function isApiMode() {
+  return activeTranslationProvider() === "api"
+}
+
+function privacyModeCopy() {
+  return isApiMode()
+    ? {
+        mode: "api",
+        icon: "cloud",
+        chip: "文本会发送至模型 API",
+        note: "模型 API · 文本会发送至第三方服务",
+      }
+    : {
+        mode: "local",
+        icon: "shield-check",
+        chip: "文本仅在本机处理",
+        note: "本机离线生成",
+      }
+}
+
 function engineStatusInfo() {
   const ready = Boolean(state.health?.translator_ready)
+  const isApi = isApiMode()
   if (ready) {
     return {
       ready: true,
       isError: false,
       badgeClass: "is-ready",
-      badgeText: "引擎就绪",
+      badgeText: isApi ? "API 就绪" : "引擎就绪",
       bannerText: "",
     }
   }
@@ -500,8 +730,32 @@ function engineStatusInfo() {
   const statusText = (
     healthStatus ||
     startupStatus ||
-    "正在后台准备翻译模型..."
+    (isApi ? "正在连接模型 API..." : "正在加载本地翻译模型...")
   ).trim()
+
+  if (state.health?.model_missing) {
+    return {
+      ready: false,
+      isError: true,
+      needsModel: true,
+      badgeClass: "is-error",
+      badgeText: "未配置模型",
+      bannerText: healthStatus || "未配置本地翻译模型，请在设置中选择或手动下载",
+    }
+  }
+
+  if (isApi) {
+    return {
+      ready: false,
+      isError: true,
+      badgeClass: "is-error",
+      badgeText: "API 未就绪",
+      bannerText:
+        healthStatus ||
+        errText ||
+        "模型 API 尚未配置，请在设置 → 模型与引擎中填写 API 信息",
+    }
+  }
 
   if (errText || isFailureStatusText(healthStatus)) {
     return {
@@ -518,7 +772,69 @@ function engineStatusInfo() {
     isError: false,
     badgeClass: "is-loading",
     badgeText: "正在启动",
-    bannerText: statusText || "正在后台下载或加载翻译模型...",
+    bannerText: statusText || "正在加载本地翻译模型...",
+  }
+}
+
+function deviceStatusInfo() {
+  const info = state.health?.device_info
+  if (!info) {
+    return {
+      isGpu: false,
+      label: "正在检测运行环境",
+      loading: true,
+    }
+  }
+  const actual = String(info.actual || "cpu").toLowerCase()
+  if (actual === "api" || state.health?.provider === "api") {
+    return {
+      isGpu: false,
+      isApi: true,
+      label: "API 模式运行中",
+      loading: false,
+    }
+  }
+  const isGpu = actual.includes("gpu")
+  return {
+    isGpu,
+    label: isGpu ? "GPU 加速运行中" : "CPU 模式运行中",
+    loading: false,
+  }
+}
+
+function engineCardInfo() {
+  const info = engineStatusInfo()
+  const ready = Boolean(state.health?.translator_ready)
+  const device = deviceStatusInfo()
+  const threads = Number(state.health?.device_info?.threads) || 0
+  const isApi = isApiMode()
+
+  if (ready) {
+    return {
+      title: isApi ? "模型 API 已就绪" : "翻译引擎就绪",
+      chip: isApi ? "API" : device.isGpu ? "GPU" : "CPU",
+      meta: isApi
+        ? `${state.config?.api_model || "模型 API"} · 通过第三方接口`
+        : `${threads ? `${threads} 线程 · ` : ""}仅本机运行`,
+      cls: "is-ready",
+    }
+  }
+  if (info.isError) {
+    return {
+      title: "引擎启动异常",
+      chip: "!",
+      meta: state.health?.translator_status || info.bannerText || "请检查模型设置",
+      cls: "is-error",
+    }
+  }
+  return {
+    title: "引擎准备中",
+    chip: "…",
+    meta:
+      state.health?.translator_status ||
+      state.startup_status ||
+      (isApi ? "正在连接模型 API" : "正在启动本地模型"),
+    cls: "is-loading",
   }
 }
 
@@ -542,13 +858,92 @@ function updateEngineIndicators() {
     banner.classList.toggle("is-error", !info.ready && info.isError)
     bannerText.textContent = info.bannerText
     if (bannerAction) {
-      bannerAction.textContent = info.isError ? "切换下载源" : "下载源"
-      bannerAction.classList.toggle("hidden", state.active_tab !== "translate")
+      bannerAction.textContent = info.needsModel ? "选择模型" : "模型设置"
+      bannerAction.classList.remove("hidden")
     }
   }
+
+  const railStatus = document.querySelector("#railEngineStatus")
+  if (railStatus) {
+    railStatus.classList.toggle("is-ready", info.ready)
+    railStatus.classList.toggle("is-loading", !info.ready && !info.isError)
+    railStatus.classList.toggle("is-error", !info.ready && info.isError)
+    railStatus.title = info.ready
+      ? isApiMode()
+        ? "模型 API 已就绪"
+        : "翻译引擎就绪 · 仅在本机运行"
+      : info.bannerText || info.badgeText
+  }
+
+  const card = document.querySelector("#settingsEngineCard")
+  if (card) {
+    const cardInfo = engineCardInfo()
+    card.classList.remove("is-ready", "is-loading", "is-error")
+    card.classList.add(cardInfo.cls)
+    const titleNode = card.querySelector("#settingsEngineTitle")
+    const chipNode = card.querySelector("#settingsEngineChip")
+    const metaNode = card.querySelector("#settingsEngineMeta")
+    if (titleNode) titleNode.textContent = cardInfo.title
+    if (chipNode) chipNode.textContent = cardInfo.chip
+    if (metaNode) metaNode.textContent = cardInfo.meta
+    card.title = cardInfo.meta
+  }
+
+  const devicePill = document.querySelector("#deviceStatusPill")
+  if (devicePill) {
+    const device = deviceStatusInfo()
+    devicePill.className = `pt-section-status${device.loading ? " is-loading" : ""}`
+    devicePill.textContent = device.label
+  }
+
+  const modelStatus = document.querySelector("#modelStatus")
+  if (modelStatus) {
+    const provider = activeTranslationProvider()
+    const ready = Boolean(state.health?.translator_ready)
+    const statusText = ready
+      ? provider === "api"
+        ? "API 模式已启用"
+        : "已就绪"
+      : state.health?.translator_status || info.bannerText || "准备中"
+    modelStatus.classList.toggle("is-loading", !ready)
+    modelStatus.title = statusText
+    const statusLabel = modelStatus.querySelector("#modelStatusText")
+    if (statusLabel) statusLabel.textContent = statusText
+  }
+
+  const modelChip = document.querySelector("#manualModelChip")
+  if (modelChip) {
+    const device = deviceStatusInfo()
+    if (device.isApi) {
+      const apiModel = state.config?.api_model || "API 模型"
+      modelChip.textContent = `API · ${apiModel}`
+    } else {
+      const localModel = state.config?.local_model || ""
+      const modelName = localModel
+        ? localModel.split(/[\\/]/).pop()
+        : "Hy-MT3"
+      modelChip.textContent = `${modelName} · ${device.isGpu ? "GPU" : "CPU"}`
+    }
+  }
+
+  const privacyCopy = privacyModeCopy()
+  const privacyTargets = [["#manualPrivacyNote", privacyCopy.note]]
+  let privacyChanged = false
+  for (const [selector, label] of privacyTargets) {
+    const node = document.querySelector(selector)
+    if (!node || node.dataset.mode === privacyCopy.mode) continue
+    node.dataset.mode = privacyCopy.mode
+    node.innerHTML = `<i data-lucide="${privacyCopy.icon}"></i><span>${label}</span>`
+    privacyChanged = true
+  }
+  if (privacyChanged) {
+    createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+  }
+
+  syncTargetLanguageSelect()
 }
 
-function renderMainWindow() {
+function renderMainWindowLegacy() {
   const isTranslateTab = state.active_tab === "translate"
   const isSettingsTab = state.active_tab === "settings"
   const info = engineStatusInfo()
@@ -678,7 +1073,7 @@ function renderMainWindow() {
   healthTimer = setInterval(refreshHealth, 1200)
 }
 
-function renderTranslateViewHTML() {
+function renderTranslateViewHTMLLegacy() {
   const source = state.manualTranslate.sourceText || ""
   const hasText = Boolean(source.trim())
   const charCount = source.length
@@ -722,7 +1117,7 @@ function renderTranslateViewHTML() {
           <textarea
             id="sourceInput"
             class="source-textarea"
-            placeholder="输入需要翻译的文本，或直接粘贴 (Ctrl+V) / 拖拽图片到此处识别..."
+            placeholder="输入需要翻译的文本，Enter 翻译，Ctrl+Enter 换行；也可粘贴 (Ctrl+V) / 拖拽图片到此处识别..."
             spellcheck="false"
           >${escapeHtml(source)}</textarea>
           <div class="source-drop-overlay" aria-hidden="true">
@@ -732,7 +1127,7 @@ function renderTranslateViewHTML() {
         </div>
         <div class="source-bottom-bar">
           <div class="shortcut-hint">
-            <span class="kbd-badge">Ctrl</span> + <span class="kbd-badge">Enter</span> 翻译 · 可粘贴/拖拽图片
+            <span class="kbd-badge">Enter</span> 翻译 · <span class="kbd-badge">Ctrl</span> + <span class="kbd-badge">Enter</span> 换行
           </div>
           <button
             id="doTranslateBtn"
@@ -789,7 +1184,7 @@ function renderTranslateViewHTML() {
   `
 }
 
-function renderResultBoxContent() {
+function renderResultBoxContentLegacy() {
   const { isLoading, ocrLoading, error, translatedText, notice } =
     state.manualTranslate
 
@@ -817,7 +1212,8 @@ function renderResultBoxContent() {
         <span class="section-label">处理失败</span>
         <div class="result-text error-text">${escapeHtml(error.trim())}</div>
         ${
-          state.manualTranslate.sourceText.trim()
+          state.manualTranslate.sourceText.trim() &&
+          state.manualTranslate.inputMode !== "image"
             ? `<button class="retry-button" id="manualRetryBtn" type="button">
                 <i data-lucide="rotate-ccw"></i>
                 <span>重试</span>
@@ -844,7 +1240,7 @@ function renderResultBoxContent() {
   return `
     <div class="manual-placeholder">
       <div class="placeholder-icon"><i data-lucide="languages"></i></div>
-      <p>输入文本后按 <span class="kbd-badge">Ctrl + Enter</span>，或粘贴/拖拽/导入图片进行 OCR 翻译</p>
+      <p>输入文本后按 <span class="kbd-badge">Enter</span> 翻译，<span class="kbd-badge">Ctrl</span> + <span class="kbd-badge">Enter</span> 换行，或粘贴/拖拽/导入图片进行 OCR 翻译</p>
     </div>
   `
 }
@@ -854,7 +1250,7 @@ function bindTranslateViewEvents() {
   const textarea = document.querySelector("#sourceInput")
   const charCount = document.querySelector("#charCount")
   const clearBtn = document.querySelector("#clearBtn")
-  const importImageBtn = document.querySelector("#importImageBtn")
+  const ocrPickBtn = document.querySelector("#ocrPickBtn")
   const imageFileInput = document.querySelector("#imageFileInput")
   const translateBtn = document.querySelector("#doTranslateBtn")
   const copyBtn = document.querySelector("#manualCopyBtn")
@@ -868,17 +1264,28 @@ function bindTranslateViewEvents() {
     if (charCount) charCount.textContent = `${value.length} 字符`
     if (clearBtn) clearBtn.disabled = !hasText || isBusy
     if (translateBtn) translateBtn.disabled = !hasText || isBusy
-    if (importImageBtn) importImageBtn.disabled = isBusy
+    syncTargetLanguageSelect()
+    syncSourceModeControls()
   }
 
   if (textarea) {
     textarea.addEventListener("input", syncInputUI)
 
     textarea.addEventListener("keydown", (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-        event.preventDefault()
-        handleManualTranslate()
+      const action = resolveTextareaEnterAction(event)
+      if (action === "native") return
+
+      event.preventDefault()
+      if (action === "newline") {
+        const start = textarea.selectionStart ?? textarea.value.length
+        const end = textarea.selectionEnd ?? start
+        textarea.setRangeText("\n", start, end, "end")
+        syncInputUI()
+        return
       }
+
+      syncInputUI()
+      handleManualTranslate()
     })
   }
 
@@ -935,15 +1342,45 @@ function bindTranslateViewEvents() {
     })
   }
 
-  importImageBtn?.addEventListener("click", () => {
+  const pickImage = async () => {
     if (!imageFileInput || state.manualTranslate.ocrLoading || state.manualTranslate.isLoading)
       return
-    imageFileInput.value = ""
-    imageFileInput.click()
+    if (state.manualTranslate.inputMode !== "image") return
+    const nativePick = window.go?.wailsui?.App?.PickImage
+    if (nativePick) {
+      try {
+        const picked = await nativePick()
+        if (!picked || picked.canceled || !picked.data_url) return
+        const response = await fetch(picked.data_url)
+        const blob = await response.blob()
+        const file = new File([blob], picked.file_name || "image", {
+          type: blob.type || "image/png",
+        })
+        await handleImageOCRFile(file)
+      } catch (error) {
+        state.manualTranslate.error = `打开图片失败: ${readableError(error)}`
+        updateManualResultBox()
+      }
+      return
+    }
+    // Vite-only preview fallback. Production uses the native PickImage binding.
+    beginFilePicker(imageFileInput)
+  }
+  ocrPickBtn?.addEventListener("click", pickImage)
+  document
+    .querySelector("#targetLanguageSelect")
+    ?.addEventListener("change", (event) => {
+      updateTargetLanguage(event.currentTarget.value)
+    })
+  document.querySelectorAll("[data-source-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      setSourceInputMode(button.dataset.sourceMode)
+    })
   })
 
   imageFileInput?.addEventListener("change", () => {
     const file = imageFileInput.files?.[0]
+    clearFilePickerPending()
     if (file) {
       handleImageOCRFile(file)
     }
@@ -1020,16 +1457,12 @@ function syncManualControlStates() {
   }
   if (charCount) charCount.textContent = `${text.length} 字符`
   if (clearBtn) clearBtn.disabled = !hasText || isBusy
-  if (importImageBtn) importImageBtn.disabled = isBusy
   if (translateBtn) {
     translateBtn.disabled = !hasText || isBusy
-    translateBtn.innerHTML = state.manualTranslate.isLoading
-      ? '<span class="loading-spinner"></span><span>翻译中...</span>'
-      : state.manualTranslate.ocrLoading
-        ? '<span class="loading-spinner"></span><span>识别中...</span>'
-        : '<i data-lucide="arrow-right-left"></i><span>立即翻译</span>'
+    translateBtn.innerHTML = renderTranslateButtonContent()
     createIcons({ icons, attrs: { "stroke-width": 1.8 } })
   }
+  syncSourceModeControls()
 }
 
 async function handleImageOCRFile(file) {
@@ -1046,6 +1479,7 @@ async function handleImageOCRFile(file) {
     return
   }
 
+  state.manualTranslate.inputMode = "image"
   state.manualTranslate.ocrLoading = true
   state.manualTranslate.error = ""
   state.manualTranslate.notice = ""
@@ -1084,13 +1518,14 @@ async function handleImageOCRFile(file) {
   }
 
   state.manualTranslate.sourceText = recognizedText
+  state.manualTranslate.inputMode = "text"
   const engineReady =
     Boolean(state.health?.translator_ready) || !window.go?.wailsui?.App?.Translate
   if (!engineReady) {
     const ocrLabel = formatDuration(ocrElapsedMs)
     state.manualTranslate.elapsedText = ocrLabel ? `OCR ${ocrLabel}` : ""
     state.manualTranslate.notice =
-      "已识别图片文字并填入原文区，AI 引擎仍在加载中，就绪后点击“立即翻译”即可"
+      "已识别图片文字并填入原文区，AI 引擎仍在加载中，就绪后按 Enter 或点击“翻译”即可"
     syncManualControlStates()
     updateManualResultBox()
     return
@@ -1175,7 +1610,7 @@ function updateManualResultBox() {
   }
 }
 
-function renderSettingsViewHTML() {
+function renderSettingsViewHTMLLegacy() {
   return `
     <div class="settings-content">
       <section class="settings-section" aria-labelledby="themeHeading">
@@ -1267,6 +1702,21 @@ function renderSettingsViewHTML() {
         <label class="field-label" for="hotkeyDisplay">触发快捷键</label>
         <input class="hotkey-input" id="hotkeyDisplay" value="${escapeHtml(state.config.hotkey_display || "")}" readonly aria-describedby="hotkeyHelp" />
         <p class="field-help" id="hotkeyHelp">点击输入框，然后按下新的组合键</p>
+      </section>
+
+      <div class="section-rule"></div>
+
+      <section class="settings-section" aria-labelledby="settingsShortcutHeading">
+        <div class="section-heading">
+          <div class="section-icon"><i data-lucide="sliders"></i></div>
+          <div>
+            <h2 id="settingsShortcutHeading">主界面设置</h2>
+            <p>按下快捷键直接打开设置页</p>
+          </div>
+        </div>
+        <label class="field-label" for="settingsHotkeyDisplay">触发快捷键</label>
+        <input class="hotkey-input" id="settingsHotkeyDisplay" value="${escapeHtml(state.config.settings_hotkey_display || "")}" readonly aria-describedby="settingsHotkeyHelp" />
+        <p class="field-help" id="settingsHotkeyHelp">点击输入框，然后按下新的组合键</p>
       </section>
 
       <div class="section-rule"></div>
@@ -1431,6 +1881,7 @@ function renderSettingsFooterHTML() {
 
 function bindSettingsViewEvents() {
   bindHotkeyInput(document.querySelector("#hotkeyDisplay"))
+  bindHotkeyInput(document.querySelector("#mainWindowHotkeyDisplay"))
   bindHotkeyInput(document.querySelector("#ocrHotkeyDisplay"))
   document
     .querySelectorAll('input[name="theme"]')
@@ -1441,6 +1892,16 @@ function bindSettingsViewEvents() {
   const aiResidentToggle = document.querySelector("#aiResidentToggle")
   const aiIdleField = document.querySelector("#aiIdleField")
   const aiIdleInput = document.querySelector("#aiIdleMinutes")
+  const uiResidentToggle = document.querySelector("#uiResidentToggle")
+  const uiIdleHint = document.querySelector("#uiIdleHint")
+  const syncUiIdleHint = () => {
+    if (!uiResidentToggle || !uiIdleHint) return
+    uiIdleHint.textContent = uiResidentToggle.checked
+      ? "当前：常驻内存"
+      : `当前：${uiResidentToggle.dataset.lastMinutes || 5} 分钟后退出`
+  }
+  uiResidentToggle?.addEventListener("change", syncUiIdleHint)
+  syncUiIdleHint()
   aiResidentToggle?.addEventListener("change", () => {
     const resident = Boolean(aiResidentToggle.checked)
     if (aiIdleField) aiIdleField.classList.toggle("is-disabled", resident)
@@ -1476,12 +1937,45 @@ function bindSettingsViewEvents() {
   document
     .querySelector("#modelDownloadBaseUrl")
     ?.addEventListener("change", () => applyDownloadSourceChange(false))
+  document
+    .querySelectorAll('input[name="translation_provider"]')
+    .forEach((input) => input.addEventListener("change", syncProviderFields))
+  document
+    .querySelector("#downloadModelBtn")
+    ?.addEventListener("click", downloadRecommendedModel)
   document.querySelector("#cancelSettingsBtn")?.addEventListener("click", () => {
     setHotkeyRecording(false)
-    state.active_tab = "translate"
-    render()
+    if (state.settings_window) requestCloseSettingsWindow()
+    else closeSettingsDialog()
+  })
+  document.querySelector("#settingsCloseBtn")?.addEventListener("click", () => {
+    setHotkeyRecording(false)
+    if (state.settings_window) requestCloseSettingsWindow()
+    else closeSettingsDialog()
   })
   document.querySelector("#saveBtn")?.addEventListener("click", saveSettings)
+  document
+    .querySelectorAll(".pt-settings-pane input, .pt-settings-pane select")
+    .forEach((control) => {
+      control.addEventListener("change", markSettingsDirty)
+    })
+  syncProviderFields()
+}
+
+function syncProviderFields() {
+  const provider =
+    document.querySelector('input[name="translation_provider"]:checked')?.value ||
+    "local"
+  document
+    .querySelector("#localProviderFields")
+    ?.classList.toggle("hidden", provider === "api")
+  document
+    .querySelector("#apiProviderFields")
+    ?.classList.toggle("hidden", provider !== "api")
+  document
+    .querySelector(".pt-settings-pane")
+    ?.classList.toggle("is-api-provider", provider === "api")
+  updateEngineIndicators()
 }
 
 function isHttpUrl(raw) {
@@ -1533,8 +2027,9 @@ async function applyDownloadSourceChange(fromRadio) {
       urlInput.value = state.config.model_download_base_url || ""
     }
     updateEngineIndicators()
+    markSettingsClean()
     if (status) {
-      showStatus(status, "下载源已切换，如模型未完成将自动重试", "success")
+      showStatus(status, "下载源已切换，仅在手动下载时使用", "success")
     }
   } catch (error) {
     if (status) showStatus(status, `切换下载源失败: ${readableError(error)}`, "error")
@@ -1630,13 +2125,39 @@ function applyTheme(theme = "system") {
   else WindowSetSystemDefaultTheme()
 }
 
+function renderHotkeyKeys(input) {
+  const keysNode = input
+    ?.closest(".pt-hotkey-picker")
+    ?.querySelector(".pt-hotkey-keys")
+  if (!keysNode) return
+
+  if (input.classList.contains("is-recording")) {
+    keysNode.textContent = "请按下组合键…"
+    return
+  }
+
+  keysNode.innerHTML = ""
+  String(input.value || "")
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .forEach((part) => {
+      const kbd = document.createElement("kbd")
+      kbd.textContent = part
+      keysNode.append(kbd)
+    })
+}
+
 function bindHotkeyInput(input) {
   if (!input) return
+  renderHotkeyKeys(input)
+
   input.addEventListener("focus", () => {
     setHotkeyRecording(true)
     input.dataset.previous = input.value
     input.value = "请按下组合键"
     input.classList.add("is-recording")
+    renderHotkeyKeys(input)
   })
 
   input.addEventListener("blur", () => {
@@ -1644,6 +2165,7 @@ function bindHotkeyInput(input) {
     if (input.classList.contains("is-recording"))
       input.value = input.dataset.previous || ""
     input.classList.remove("is-recording")
+    renderHotkeyKeys(input)
   })
 
   input.addEventListener("keydown", (event) => {
@@ -1652,6 +2174,7 @@ function bindHotkeyInput(input) {
     if (event.key === "Escape") {
       input.value = input.dataset.previous || ""
       input.blur()
+      renderHotkeyKeys(input)
       return
     }
     if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return
@@ -1667,6 +2190,8 @@ function bindHotkeyInput(input) {
     input.value = parts.join("+")
     input.dataset.previous = input.value
     input.classList.remove("is-recording")
+    renderHotkeyKeys(input)
+    markSettingsDirty()
     input.blur()
   })
 }
@@ -1684,6 +2209,8 @@ async function saveSettings() {
   const button = document.querySelector("#saveBtn")
   const hotkeyDisplay =
     document.querySelector("#hotkeyDisplay")?.value.trim() || ""
+  const mainWindowHotkeyDisplay =
+    document.querySelector("#mainWindowHotkeyDisplay")?.value.trim() || ""
   const ocrHotkeyDisplay =
     document.querySelector("#ocrHotkeyDisplay")?.value.trim() || ""
   const serverPort = Number(document.querySelector("#serverPort")?.value)
@@ -1706,8 +2233,25 @@ async function saveSettings() {
   )
     .trim()
     .replace(/\/+$/, "")
+  const targetLanguage =
+    document.querySelector("#targetLanguage")?.value || "auto"
+  const selectionTargetLanguage =
+    document.querySelector("#selectionTargetLanguage")?.value || ""
+  const translationProvider =
+    document.querySelector('input[name="translation_provider"]:checked')?.value ||
+    "local"
+  const localModel = document.querySelector("#localModelSelect")?.value || ""
+  const apiBaseUrl = (document.querySelector("#apiBaseUrl")?.value || "")
+    .trim()
+    .replace(/\/+$/, "")
+  const apiKey = (document.querySelector("#apiKey")?.value || "").trim()
+  const apiModel = (document.querySelector("#apiModel")?.value || "").trim()
 
-  if (!isValidHotkey(hotkeyDisplay) || !isValidHotkey(ocrHotkeyDisplay)) {
+  if (
+    !isValidHotkey(hotkeyDisplay) ||
+    !isValidHotkey(mainWindowHotkeyDisplay) ||
+    !isValidHotkey(ocrHotkeyDisplay)
+  ) {
     if (status) showStatus(status, "快捷键需要包含修饰键和普通按键", "error")
     return
   }
@@ -1716,6 +2260,19 @@ async function saveSettings() {
       showStatus(status, "自定义下载地址需要以 http:// 或 https:// 开头", "error")
     document.querySelector("#modelDownloadBaseUrl")?.focus()
     return
+  }
+  if (translationProvider === "api") {
+    if (!isHttpUrl(apiBaseUrl)) {
+      if (status)
+        showStatus(status, "API Base URL 需要以 http:// 或 https:// 开头", "error")
+      document.querySelector("#apiBaseUrl")?.focus()
+      return
+    }
+    if (!apiModel) {
+      if (status) showStatus(status, "请填写 API 模型名", "error")
+      document.querySelector("#apiModel")?.focus()
+      return
+    }
   }
   if (
     !Number.isInteger(serverPort) ||
@@ -1748,6 +2305,15 @@ async function saveSettings() {
     ...state.config,
     hotkey: displayHotkeyToExpr(hotkeyDisplay),
     hotkey_display: normalizeDisplay(hotkeyDisplay),
+    main_window_hotkey: displayHotkeyToExpr(mainWindowHotkeyDisplay),
+    main_window_hotkey_display: normalizeDisplay(mainWindowHotkeyDisplay),
+    target_language: targetLanguage,
+    selection_target_language: selectionTargetLanguage,
+    translation_provider: translationProvider,
+    local_model: localModel,
+    api_base_url: apiBaseUrl,
+    api_key: apiKey,
+    api_model: apiModel,
     ocr_enabled: Boolean(document.querySelector("#ocrEnabled")?.checked),
     ocr_hotkey: displayHotkeyToExpr(ocrHotkeyDisplay),
     ocr_hotkey_display: normalizeDisplay(ocrHotkeyDisplay),
@@ -1770,6 +2336,7 @@ async function saveSettings() {
   }
 
   if (button) button.disabled = true
+  markSettingsSaving()
   if (status) showStatus(status, "正在保存...", "pending")
   try {
     await SaveConfig(next)
@@ -1777,15 +2344,18 @@ async function saveSettings() {
     state.config = synced.config || next
     if (synced.health) state.health = synced.health
     updateEngineIndicators()
+    loadModelCatalog().catch(() => {})
+    markSettingsClean()
     if (status) {
       showStatus(status, "设置已保存", "success")
       setTimeout(() => {
         if (status.textContent === "设置已保存") {
-          showStatus(status, "保存后立即应用设置", "")
+          showStatus(status, "更改会在保存后立即生效", "")
         }
       }, 2500)
     }
   } catch (error) {
+    markSettingsDirty()
     if (status) showStatus(status, readableError(error), "error")
   } finally {
     if (button) button.disabled = false
@@ -1819,7 +2389,7 @@ function renderStartup() {
   if (window.runtime?.WindowSetSize) {
     if (isMain) {
       if (!mainWindowSized) {
-        WindowSetSize(458, 640)
+        WindowSetSize(900, 660)
         if (window.runtime?.WindowCenter) WindowCenter()
         mainWindowSized = true
       }
@@ -1829,7 +2399,9 @@ function renderStartup() {
       startupWindowSized = true
     }
   }
-  const status = state.startup_status || "正在加载翻译模型..."
+  const status =
+    state.startup_status ||
+    (isApiMode() ? "正在连接模型 API..." : "正在加载翻译模型...")
   const error = state.startup_error
   const progress = parseProgress(status)
   const isDownloading = isDownloadingModel(status)
@@ -1839,7 +2411,7 @@ function renderStartup() {
       <header class="startup-header" style="--wails-draggable: drag;">
         <div class="startup-brand">
           <div class="brand-mark" aria-hidden="true"><i data-lucide="languages"></i></div>
-          <span class="startup-title">${isDownloading ? "PopTrans · 模型准备" : "PopTrans · 正在启动"}</span>
+          <span class="startup-title">${isDownloading ? "PopTrans · 模型下载" : "PopTrans · 正在启动"}</span>
         </div>
         <button class="startup-close-btn" id="startupDismissBtn" type="button" title="${isDownloading ? "最小化到托盘后台下载" : "最小化到托盘"}" aria-label="${isDownloading ? "最小化到托盘后台下载" : "最小化到托盘"}">
           <i data-lucide="x"></i>
@@ -1857,9 +2429,9 @@ function renderStartup() {
         <div class="startup-actions">
           <button class="startup-bg-btn" id="startupBgBtn" type="button" title="转入后台静默下载">
             <i data-lucide="sparkles"></i>
-            <span>转入后台静默下载</span>
+            <span>隐藏窗口并继续下载</span>
           </button>
-          <p class="startup-hint">首次启动需下载模型，可隐藏窗口后台运行</p>
+          <p class="startup-hint">模型下载可隐藏窗口继续，完成后会自动加载</p>
         </div>
         `
             : ""
@@ -1895,6 +2467,135 @@ function dismissStartup() {
   }
 }
 
+let modelCatalogCache = null
+let modelDownloadPollTimer = null
+
+function formatModelSize(bytes) {
+  const size = Number(bytes) || 0
+  if (size <= 0) return ""
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function stopModelDownloadPoll() {
+  if (modelDownloadPollTimer) {
+    clearTimeout(modelDownloadPollTimer)
+    modelDownloadPollTimer = null
+  }
+}
+
+function applyModelCatalog(catalog) {
+  modelCatalogCache = catalog || null
+  if (!catalog) return
+  const models = Array.isArray(catalog.models) ? catalog.models : []
+  const select = document.querySelector("#localModelSelect")
+  if (select) {
+    const previous = select.value
+    const current = previous || state.config?.local_model || ""
+    const options = [
+      `<option value="">默认推荐模型（Hy-MT3-1.8B）</option>`,
+      ...models.map((item) => {
+        const path = String(item.path || "")
+        const name = String(item.name || path.split(/[\\/]/).pop() || path)
+        const size = formatModelSize(item.size_bytes)
+        return `<option value="${escapeHtml(path)}"${path === current ? " selected" : ""}>${escapeHtml(name)}${item.active ? "（当前）" : ""}${size ? ` · ${size}` : ""}</option>`
+      }),
+    ]
+    if (current && !models.some((item) => String(item.path || "") === current)) {
+      options.push(
+        `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)}</option>`,
+      )
+    }
+    select.innerHTML = options.join("")
+  }
+
+  const download = catalog.download || {}
+  const button = document.querySelector("#downloadModelBtn")
+  const progress = document.querySelector("#modelDownloadProgress")
+  const downloading = download.state === "downloading"
+  if (button) {
+    button.disabled = downloading
+    button.textContent = downloading
+      ? `下载中 ${Math.max(0, Math.min(100, Number(download.progress) || 0))}%`
+      : download.state === "completed"
+        ? "下载完成"
+        : "下载推荐模型"
+  }
+  if (progress) {
+    if (download.error) {
+      progress.textContent = String(download.error)
+    } else if (download.message) {
+      progress.textContent = String(download.message)
+    } else if (downloading) {
+      progress.textContent = `${Math.max(0, Math.min(100, Number(download.progress) || 0))}%`
+    } else if (catalog.recommended_model?.installed) {
+      progress.textContent = "推荐模型已安装"
+    } else {
+      progress.textContent = ""
+    }
+  }
+  if (downloading && !modelDownloadPollTimer) {
+    modelDownloadPollTimer = setTimeout(() => {
+      modelDownloadPollTimer = null
+      loadModelCatalog().catch(() => {})
+    }, 1000)
+  }
+}
+
+async function loadModelCatalog() {
+  const api = window.go?.wailsui?.App
+  if (!api?.ListTranslationModels) return
+  if (!document.querySelector("#localModelSelect")) {
+    stopModelDownloadPoll()
+    return
+  }
+  try {
+    applyModelCatalog(await api.ListTranslationModels())
+  } catch (error) {
+    const progress = document.querySelector("#modelDownloadProgress")
+    if (progress) progress.textContent = readableError(error)
+  }
+}
+
+async function downloadRecommendedModel() {
+  const api = window.go?.wailsui?.App
+  const button = document.querySelector("#downloadModelBtn")
+  const progress = document.querySelector("#modelDownloadProgress")
+  if (!api?.DownloadRecommendedModel) {
+    if (progress) progress.textContent = "预览模式下不会下载模型"
+    return
+  }
+  if (button) button.disabled = true
+  if (progress) progress.textContent = "正在准备下载…"
+  try {
+    await api.DownloadRecommendedModel()
+    await loadModelCatalog()
+  } catch (error) {
+    if (button) button.disabled = false
+    if (progress) progress.textContent = readableError(error)
+  }
+}
+
+async function updateTargetLanguage(code) {
+  const previous = state.config?.target_language || "auto"
+  const next = code || "auto"
+  if (next === previous) return
+  state.config = { ...state.config, target_language: next }
+  syncTargetLanguageSelect()
+  if (!window.go?.wailsui?.App?.SaveConfig) return
+  try {
+    await SaveConfig(state.config)
+    const synced = await State()
+    if (synced.config) state.config = synced.config
+    if (synced.health) state.health = synced.health
+    updateEngineIndicators()
+  } catch (error) {
+    state.config = { ...state.config, target_language: previous }
+    syncTargetLanguageSelect()
+    state.manualTranslate.error = `设置目标语言失败: ${readableError(error)}`
+    updateManualResultBox()
+  }
+}
+
 async function refreshHealth() {
   if (!window.go?.wailsui?.App) return
   try {
@@ -1902,6 +2603,16 @@ async function refreshHealth() {
     state.health = next.health || {}
     state.startup_status = next.startup_status ?? ""
     state.startup_error = next.startup_error ?? ""
+    if (next.config) {
+      const previousTheme = state.config?.theme
+      state.config = next.config
+      if (!state.settings_window && previousTheme !== next.config.theme) {
+        applyTheme(next.config.theme)
+      }
+    }
+    if (typeof next.settings_window === "boolean") {
+      state.settings_window = next.settings_window
+    }
     updateEngineIndicators()
   } catch {
     // The next interval retries
@@ -1915,11 +2626,14 @@ async function copyResult(
 ) {
   const status = document.querySelector(statusSelector)
   const button = document.querySelector(btnSelector)
+  const baseStatusClass = status?.classList.contains("pt-copy-status")
+    ? "pt-copy-status"
+    : "result-copy-status"
   try {
     await navigator.clipboard.writeText(text || "")
     if (status) {
       status.textContent = "已复制"
-      status.className = "result-copy-status success"
+      status.className = `${baseStatusClass} success`
     }
     if (button) {
       button.innerHTML = '<i data-lucide="check"></i>'
@@ -1935,30 +2649,19 @@ async function copyResult(
         }
         if (status) {
           status.textContent = ""
-          status.className = "result-copy-status"
+          status.className = baseStatusClass
         }
       }, 1800)
     }
   } catch {
     if (status) {
       status.textContent = "复制失败"
-      status.className = "result-copy-status error"
+      status.className = `${baseStatusClass} error`
     }
   }
 }
 
-function closeWindow() {
-  if (state.startup_loading) {
-    startupDismissed = true
-  }
-  resultShowTimestamp = 0
-  windowShown = false
-  lastResultHeight = 0
-  resultSignature = ""
-  state.manualTranslate = emptyManualTranslateState()
-  if (document.querySelector(".result-shell")) {
-    app.innerHTML = ""
-  }
+function hideWailsWindow() {
   try {
     if (window.go?.wailsui?.App?.HideWindow) {
       HideWindow()
@@ -1974,18 +2677,59 @@ function closeWindow() {
   }
 }
 
+function closeWindow() {
+  if (state.startup_loading) {
+    startupDismissed = true
+  }
+  resultShowTimestamp = 0
+  windowShown = false
+  lastResultHeight = 0
+  resultSignature = ""
+  state.settingsDialogOpen = false
+  state.manualTranslate = emptyManualTranslateState()
+  if (document.querySelector(".result-shell")) {
+    app.innerHTML = ""
+  }
+  hideWailsWindow()
+}
+
+function closeResultWindow() {
+  resultShowTimestamp = 0
+  windowShown = false
+  lastResultHeight = 0
+  resultSignature = ""
+  state.settingsDialogOpen = false
+  state.manualTranslate = emptyManualTranslateState()
+  if (document.querySelector(".result-shell")) {
+    app.innerHTML = ""
+  }
+  hideWailsWindow()
+}
+
 function handleWindowKeydown(event) {
-  if (event.key === "Escape" && !event.repeat) {
-    if (state.startup_loading) {
+  if (event.key !== "Escape" || event.repeat) return
+  if (event.target?.closest?.(".pt-settings-dialog, .pt-history-dialog")) return
+  if (state.settings_window) {
+    if (document.querySelector(".pt-settings-window-app")) {
       event.preventDefault()
-      dismissStartup()
-      return
+      requestCloseSettingsWindow()
     }
-    if (state.mode === "result") {
-      event.preventDefault()
-      closeWindow()
-      return
-    }
+    return
+  }
+
+  const action = resolveGlobalEscapeAction({
+    settingsDialogOpen: state.settingsDialogOpen,
+    filePickerPending,
+    startupVisible: state.startup_loading,
+    resultVisible:
+      state.mode === "result" && Boolean(document.querySelector(".result-shell")),
+  })
+  if (action === "dismiss-startup") {
+    event.preventDefault()
+    dismissStartup()
+  } else if (action === "close-result") {
+    event.preventDefault()
+    closeResultWindow()
   }
 }
 
@@ -1993,6 +2737,7 @@ function fitResultWindow() {
   if (!window.runtime?.WindowSetSize) return
 
   const header = document.querySelector(".result-header")
+  const languageBar = document.querySelector(".result-language-bar")
   const content = document.querySelector(".result-content")
   const shell = document.querySelector(".result-shell")
   if (!header || !content || !shell) return
@@ -2022,6 +2767,7 @@ function fitResultWindow() {
       Math.ceil(
         shellSpacing +
           header.offsetHeight +
+          (languageBar ? languageBar.offsetHeight : 0) +
           contentPadding +
           childrenHeight +
           2,
@@ -2036,7 +2782,9 @@ function fitResultWindow() {
 
 function showStatus(node, message, type) {
   node.textContent = message
-  node.className = `action-status ${type}`
+  node.className = node.classList.contains("pt-save-status")
+    ? `pt-save-status ${type}`
+    : `action-status ${type}`
 }
 
 function isValidHotkey(value) {
@@ -2104,6 +2852,1368 @@ function escapeHtml(value) {
   )
 }
 
+/* --------------------------------------------------------------------------
+ * Main workbench + settings redesign
+ * ------------------------------------------------------------------------ */
+
+function renderMainWindow() {
+  const info = engineStatusInfo()
+
+  app.innerHTML = `
+    <div class="pt-app">
+      <header class="pt-titlebar" style="--wails-draggable: drag;">
+        <div class="pt-titlebar-left">
+          <span class="pt-titlebar-brand" aria-hidden="true"><i data-lucide="languages"></i></span>
+          <span class="pt-titlebar-title">文本翻译</span>
+          <span class="pt-titlebar-context">PopTrans</span>
+        </div>
+        <div class="pt-titlebar-right">
+          <span class="pt-engine-pill ${info.badgeClass}" id="engineState" title="AI 引擎状态">
+            <span class="pt-engine-pill-dot"></span>
+            <span id="engineText">${escapeHtml(info.badgeText)}</span>
+          </span>
+          <button class="pt-chrome-btn" id="openHistoryBtn" type="button" title="翻译历史" aria-label="打开翻译历史"><i data-lucide="history"></i></button>
+          <button class="pt-chrome-btn" id="openSettingsBtn" type="button" title="设置" aria-label="打开设置"><i data-lucide="sliders"></i></button>
+          <span class="pt-chrome-divider" aria-hidden="true"></span>
+          <button class="pt-chrome-btn" id="mainMinBtn" type="button" title="最小化" aria-label="最小化"><i data-lucide="minus"></i></button>
+          <button class="pt-chrome-btn" id="mainMaxBtn" type="button" title="最大化 / 还原" aria-label="最大化 / 还原"><i data-lucide="maximize-2"></i></button>
+          <span class="pt-chrome-divider" aria-hidden="true"></span>
+          <button class="pt-chrome-btn" id="mainCloseBtn" type="button" title="关闭窗口" aria-label="关闭窗口"><i data-lucide="x"></i></button>
+        </div>
+      </header>
+
+      <div class="pt-engine-banner ${info.ready ? "hidden" : info.isError ? "is-error" : "is-loading"}" id="engineBanner" role="status">
+        <span class="pt-engine-banner-dot"></span>
+        <span class="pt-engine-banner-text" id="engineBannerText">${escapeHtml(info.bannerText)}</span>
+        <button class="pt-engine-banner-action" id="engineBannerActionBtn" type="button">${info.isError ? "切换下载源" : "下载源"}</button>
+      </div>
+
+      <div class="pt-workspace">
+        ${renderTranslateWorkspaceHTML()}
+      </div>
+
+      <dialog class="pt-settings-dialog" id="settingsDialog" aria-labelledby="settingsDialogTitle"></dialog>
+      <dialog class="pt-history-dialog" id="historyDialog" aria-labelledby="historyDialogTitle"></dialog>
+    </div>
+  `
+
+  document.querySelector("#openSettingsBtn")?.addEventListener("click", () => {
+    openSettingsRequest()
+  })
+  document.querySelector("#openHistoryBtn")?.addEventListener("click", () => {
+    openHistoryDialog()
+  })
+  document
+    .querySelector("#engineBannerActionBtn")
+    ?.addEventListener("click", () => {
+      openSettingsRequest()
+    })
+
+  const maxBtn = document.querySelector("#mainMaxBtn")
+  const syncMaxIcon = async () => {
+    if (!maxBtn || !window.runtime?.WindowIsMaximised) return
+    try {
+      const maximised = await WindowIsMaximised()
+      maxBtn.innerHTML = `<i data-lucide="${maximised ? "minimize-2" : "maximize-2"}"></i>`
+      maxBtn.title = maximised ? "还原窗口" : "最大化"
+      createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+    } catch {
+      // ignore
+    }
+  }
+  maxBtn?.addEventListener("click", () => {
+    if (!window.runtime?.WindowToggleMaximise) return
+    WindowToggleMaximise()
+    setTimeout(syncMaxIcon, 80)
+  })
+  syncMaxIcon()
+  document.querySelector("#mainMinBtn")?.addEventListener("click", () => {
+    if (window.runtime?.WindowMinimise) WindowMinimise()
+  })
+  document.querySelector("#mainCloseBtn")?.addEventListener("click", closeWindow)
+
+  const dialog = document.querySelector("#settingsDialog")
+  dialog?.addEventListener("cancel", (event) => {
+    event.preventDefault()
+    closeSettingsDialog()
+  })
+  dialog?.addEventListener("click", (event) => {
+    if (event.target === dialog) closeSettingsDialog()
+  })
+  const historyDialog = document.querySelector("#historyDialog")
+  historyDialog?.addEventListener("cancel", (event) => {
+    event.preventDefault()
+    closeHistoryDialog()
+  })
+  historyDialog?.addEventListener("click", (event) => {
+    if (event.target === historyDialog) closeHistoryDialog()
+  })
+
+  bindTranslateViewEvents()
+  updateEngineIndicators()
+  if (state.settingsDialogOpen) openSettingsDialog()
+
+  if (healthTimer) clearInterval(healthTimer)
+  healthTimer = setInterval(refreshHealth, 1200)
+}
+
+function renderTargetLanguageLabel(text) {
+  const value = String(text || "")
+  const cjk = (value.match(/[\u3400-\u9fff]/g) || []).length
+  const total = value.replace(/\s/g, "").length
+  if (!total) return "自动互译"
+  return cjk / total > 0.3 ? "English" : "中文"
+}
+
+function renderTranslateButtonContent() {
+  if (state.manualTranslate.isLoading) {
+    return '<span class="pt-spinner"></span><span>翻译中...</span>'
+  }
+  if (state.manualTranslate.ocrLoading) {
+    return '<span class="pt-spinner"></span><span>识别中...</span>'
+  }
+  return '<i data-lucide="arrow-right"></i><span>翻译</span>'
+}
+
+function renderTranslateWorkspaceHTML() {
+  const source = state.manualTranslate.sourceText || ""
+  const hasText = Boolean(source.trim())
+  const charCount = source.length
+  const isBusy =
+    state.manualTranslate.isLoading || state.manualTranslate.ocrLoading
+  const elapsedText = state.manualTranslate.elapsedText || ""
+  const device = deviceStatusInfo()
+  const imageMode = state.manualTranslate.inputMode === "image"
+
+  return `
+    <main class="pt-pane pt-workbench-pane">
+      <div class="pt-workbench-area">
+        <header class="pt-page-intro">
+          <div>
+            <h1>翻译工作台</h1>
+            <p>输入或粘贴文本，自动识别源语言并翻译。</p>
+          </div>
+          <div class="pt-intro-right">
+            <div class="pt-language-pair" aria-label="翻译语言">
+              <div class="pt-pair-side pt-pair-source">
+                <span class="pt-pair-label">源语言</span>
+                <span class="pt-pair-value"><i data-lucide="sparkles"></i>自动检测</span>
+              </div>
+              <span class="pt-pair-arrow" aria-hidden="true"><i data-lucide="arrow-right"></i></span>
+              <label class="pt-pair-side pt-pair-target">
+                <span class="pt-pair-label">目标语言</span>
+                <select id="targetLanguageSelect" class="pt-pair-select" aria-label="目标语言">
+                  ${renderLanguageOptions(state.config?.target_language || "auto")}
+                </select>
+              </label>
+            </div>
+          </div>
+        </header>
+
+        <div class="pt-workbench-grid">
+          <section class="pt-panel pt-source-panel" id="sourceCard" aria-labelledby="sourceHeading">
+            <header class="pt-panel-head">
+              <div class="pt-panel-title-group">
+                <span class="pt-panel-label" id="sourceHeading">原文</span>
+                <span class="pt-lang-chip" id="sourceLangModeChip"><i data-lucide="sparkles"></i><span>${imageMode ? "图片识别" : "自动检测"}</span></span>
+              </div>
+              <div class="pt-panel-actions">
+                <div class="pt-source-mode" role="tablist" aria-label="原文输入方式">
+                  <button class="pt-source-mode-btn ${imageMode ? "" : "is-active"}" type="button" role="tab" data-source-mode="text" aria-selected="${!imageMode}" ${isBusy ? "disabled" : ""}>文本</button>
+                  <button class="pt-source-mode-btn ${imageMode ? "is-active" : ""}" type="button" role="tab" data-source-mode="image" aria-selected="${imageMode}" ${isBusy ? "disabled" : ""}>图片 OCR</button>
+                </div>
+                <button class="pt-icon-btn" id="clearBtn" type="button" title="清空内容" aria-label="清空内容" ${hasText && !isBusy && !imageMode ? "" : "disabled"} ${imageMode ? "hidden" : ""}>
+                  <i data-lucide="trash-2"></i>
+                </button>
+              </div>
+            </header>
+
+            <div class="pt-editor-wrap ${imageMode ? "hidden" : ""}" id="textInputPane">
+              <textarea
+                id="sourceInput"
+                class="pt-source-input"
+                placeholder="输入需要翻译的文本，Enter 翻译，Ctrl+Enter 换行；也可粘贴 (Ctrl+V) / 拖拽图片到此处识别..."
+                spellcheck="false"
+              >${escapeHtml(source)}</textarea>
+              <div class="pt-drop-overlay" aria-hidden="true">
+                <i data-lucide="image-up"></i>
+                <span>松开即可识别图片文字并翻译</span>
+              </div>
+            </div>
+
+            <div class="pt-ocr-wrap ${imageMode ? "" : "hidden"}" id="imageInputPane">
+              <div class="pt-ocr-dropzone" id="ocrDropzone">
+                <span class="pt-empty-icon" aria-hidden="true"><i data-lucide="image-up"></i></span>
+                <h3 id="ocrDropTitle">把图片放到这里</h3>
+                <p>拖入截图，或从本机选择一张图片</p>
+                <button class="pt-btn pt-btn-primary pt-ocr-pick-btn" id="ocrPickBtn" type="button">选择图片</button>
+                <span class="pt-ocr-formats">PNG · JPG · WebP · BMP · GIF · 最大 10MB</span>
+                <span class="pt-ocr-paste">也可以直接 Ctrl+V 粘贴截图</span>
+                <input id="imageFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif,image/*" hidden />
+              </div>
+            </div>
+
+            <footer class="pt-panel-foot pt-source-foot">
+              <div class="pt-shortcut-hints ${imageMode ? "hidden" : ""}" id="textShortcutHints">
+                <span><kbd>Enter</kbd> 翻译</span>
+                <span><kbd>Ctrl</kbd> + <kbd>Enter</kbd> 换行</span>
+              </div>
+              <div class="pt-shortcut-hints ${imageMode ? "" : "hidden"}" id="imageShortcutHints">
+                <span>选择或拖入图片，识别完成后自动回到文本</span>
+              </div>
+              <div class="pt-foot-right">
+                <span class="pt-char-count ${imageMode ? "hidden" : ""}" id="charCount">${charCount} 字符</span>
+                <button id="doTranslateBtn" class="pt-translate-btn ${imageMode ? "hidden" : ""}" type="button" ${isBusy || !hasText ? "disabled" : ""}>
+                  ${renderTranslateButtonContent()}
+                </button>
+              </div>
+            </footer>
+          </section>
+
+          <section class="pt-panel pt-target-panel" aria-labelledby="targetHeading">
+            <header class="pt-panel-head">
+              <div class="pt-panel-title-group">
+                <span class="pt-panel-label" id="targetHeading">译文</span>
+                <span class="pt-target-caption" id="targetLanguageChip">${escapeHtml(languageLabel(state.config?.target_language || "auto"))}</span>
+              </div>
+              <div class="pt-panel-actions">
+                <span id="manualElapsed" class="pt-elapsed ${elapsedText ? "" : "hidden"}" aria-live="polite">
+                  <i data-lucide="clock"></i>
+                  <span>${escapeHtml(elapsedText)}</span>
+                </span>
+                <span id="manualCopyStatus" class="pt-copy-status" aria-live="polite"></span>
+                <button class="pt-icon-btn" id="manualCopyBtn" type="button" title="复制译文" aria-label="复制译文" ${!state.manualTranslate.translatedText ? "disabled" : ""}>
+                  <i data-lucide="clipboard"></i>
+                </button>
+              </div>
+            </header>
+
+            <div class="pt-result-wrap" id="manualResultBox">${renderResultBoxContent()}</div>
+
+            <footer class="pt-panel-foot pt-target-foot">
+              <span class="pt-offline-note" id="manualPrivacyNote">
+                <i data-lucide="lock-keyhole"></i>
+                <span>本机离线生成</span>
+              </span>
+              <span class="pt-model-chip" id="manualModelChip">Hy-MT3 · ${device.isGpu ? "GPU" : "CPU"}</span>
+            </footer>
+          </section>
+        </div>
+      </div>
+    </main>
+  `
+}
+
+function renderResultBoxContent() {
+  const { isLoading, ocrLoading, error, translatedText, notice } =
+    state.manualTranslate
+
+  if (ocrLoading) {
+    return `
+      <div class="pt-loading-box" role="status" aria-live="polite">
+        <span class="pt-loading-label"><span class="pt-spinner" aria-hidden="true"></span>正在识别图片中的文字...</span>
+        <span class="pt-skeleton"></span><span class="pt-skeleton"></span><span class="pt-skeleton"></span>
+      </div>
+    `
+  }
+
+  if (isLoading) {
+    const loadingLabel = isApiMode()
+      ? "正在请求模型 API 翻译..."
+      : "正在进行本地模型翻译..."
+    return `
+      <div class="pt-loading-box" role="status" aria-live="polite">
+        <span class="pt-loading-label"><span class="pt-spinner" aria-hidden="true"></span>${loadingLabel}</span>
+        <span class="pt-skeleton"></span><span class="pt-skeleton"></span><span class="pt-skeleton"></span>
+      </div>
+    `
+  }
+
+  if (error) {
+    return `
+      <div class="pt-error-box" role="alert">
+        <div class="pt-error-title">处理失败</div>
+        <div class="pt-error-text">${escapeHtml(error.trim())}</div>
+        ${
+          state.manualTranslate.sourceText.trim()
+            ? `<button class="pt-retry-btn" id="manualRetryBtn" type="button">
+                <i data-lucide="rotate-ccw"></i>
+                <span>重试</span>
+              </button>`
+            : ""
+        }
+      </div>
+    `
+  }
+
+  if (translatedText && translatedText.trim()) {
+    return `<div class="pt-result-text" tabindex="0">${escapeHtml(translatedText.trim())}</div>`
+  }
+
+  if (notice) {
+    return `
+      <div class="pt-empty-box pt-notice-box">
+        <span class="pt-empty-icon" aria-hidden="true"><i data-lucide="image-up"></i></span>
+        <h3>提示</h3>
+        <p>${escapeHtml(notice)}</p>
+      </div>
+    `
+  }
+
+  return `
+    <div class="pt-empty-box">
+      <span class="pt-empty-icon" aria-hidden="true"><i data-lucide="languages"></i></span>
+      <h3>译文会出现在这里</h3>
+      <p>输入或粘贴文本，按 Enter 开始翻译。</p>
+    </div>
+  `
+}
+
+function renderSettingsNavItem(target, label, icon, active = false) {
+  return `
+    <button class="pt-nav-item${active ? " is-active" : ""}" type="button" data-target="${target}" title="${label}" ${active ? 'aria-current="true"' : ""}>
+      <i data-lucide="${icon}"></i>
+      <span class="pt-nav-label">${label}</span>
+    </button>
+  `
+}
+
+function renderSettingsTab(tab, label, icon) {
+  const active = activeSettingsTab === tab
+  return `
+    <button class="pt-settings-tab${active ? " is-active" : ""}" type="button" role="tab" data-settings-tab="${tab}" aria-selected="${active}" aria-controls="settings-${tab}">
+      <i data-lucide="${icon}"></i>
+      <span>${label}</span>
+    </button>
+  `
+}
+
+function renderPtThemeCard(value, icon, label, selectedValue) {
+  return `
+    <label class="pt-theme-card">
+      <input type="radio" name="theme" value="${value}" ${selectedValue === value ? "checked" : ""} />
+      <i data-lucide="${icon}"></i>
+      <span>${label}</span>
+    </label>
+  `
+}
+
+function renderPtSegmentedOption(name, value, checked, label) {
+  return `
+    <label>
+      <input type="radio" name="${name}" value="${value}" ${checked ? "checked" : ""} />
+      <span>${label}</span>
+    </label>
+  `
+}
+
+function renderPtSwitch(id, checked, label, attrs = "") {
+  return `
+    <label class="pt-switch" title="${escapeHtml(label)}">
+      <input id="${id}" type="checkbox" role="switch" ${checked ? "checked" : ""} ${attrs} />
+      <span class="pt-switch-track" aria-hidden="true"></span>
+      <span class="sr-only">${escapeHtml(label)}</span>
+    </label>
+  `
+}
+
+function renderPtHotkeyPicker(id, value, wrapperId, disabled, label) {
+  return `
+    <div class="pt-hotkey-picker${disabled ? " is-disabled" : ""}" id="${wrapperId}">
+      <input class="pt-hotkey-native" id="${id}" value="${escapeHtml(value || "")}" readonly ${disabled ? "disabled" : ""} aria-label="${escapeHtml(label)}" />
+      <span class="pt-hotkey-keys" aria-hidden="true"></span>
+    </div>
+  `
+}
+
+function renderDeviceStatusBadge() {
+  const device = deviceStatusInfo()
+  return `<span class="pt-section-status${device.loading ? " is-loading" : ""}" id="deviceStatusPill">${escapeHtml(device.label)}</span>`
+}
+
+function supportedLanguageOptions() {
+  const live = state.health?.supported_languages
+  if (Array.isArray(live) && live.length) {
+    return live
+      .map((item) =>
+        Array.isArray(item)
+          ? { code: String(item[0]), name: String(item[1]) }
+          : { code: String(item.code || item.value || ""), name: String(item.name || item.label || item.code || "") },
+      )
+      .filter((item) => item.code && item.name)
+  }
+  return FALLBACK_LANGUAGES.map(([code, name]) => ({ code, name }))
+}
+
+function languageLabel(code) {
+  if (!code || code === "auto") return "自动互译"
+  return supportedLanguageOptions().find((item) => item.code === code)?.name || code
+}
+
+function renderLanguageOptions(selected = "auto") {
+  const options = supportedLanguageOptions()
+  const available = options.some((item) => item.code === selected)
+  return [
+    `<option value="auto"${selected === "auto" ? " selected" : ""}>自动互译（中 ⇄ 英）</option>`,
+    ...options.map(
+      (item) =>
+        `<option value="${escapeHtml(item.code)}"${item.code === selected ? " selected" : ""}>${escapeHtml(item.name)}</option>`,
+    ),
+    ...(selected !== "auto" && !available
+      ? [`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)}</option>`]
+      : []),
+  ].join("")
+}
+
+function renderSelectionLanguageOptions(selected = "") {
+  const followTarget = languageLabel(state.config?.target_language || "auto")
+  const options = supportedLanguageOptions()
+  const hasSelected = options.some((item) => item.code === selected)
+  return [
+    `<option value=""${!selected ? " selected" : ""}>跟随「翻译与语言」设置（${escapeHtml(followTarget)}）</option>`,
+    ...options.map(
+      (item) =>
+        `<option value="${escapeHtml(item.code)}"${item.code === selected ? " selected" : ""}>${escapeHtml(item.name)}</option>`,
+    ),
+    ...(selected && !hasSelected
+      ? [`<option value="${escapeHtml(selected)}" selected>${escapeHtml(selected)}</option>`]
+      : []),
+  ].join("")
+}
+
+function syncTargetLanguageSelect() {
+  const select = document.querySelector("#targetLanguageSelect")
+  const selected = state.config?.target_language || "auto"
+  const caption = document.querySelector("#targetLanguageChip")
+  if (caption) caption.textContent = languageLabel(selected)
+  if (!select) return
+  const options = supportedLanguageOptions()
+  const key = options.map((item) => item.code).join(",")
+  if (select.dataset.languageKey !== key) {
+    select.dataset.languageKey = key
+    select.innerHTML = renderLanguageOptions(selected)
+  }
+  if (document.activeElement !== select && select.value !== selected) {
+    select.value = selected
+  }
+}
+
+function renderSettingsViewHTML({ standalone = false } = {}) {
+  const cfg = state.config || {}
+  const themeValue = cfg.theme || "system"
+  const deviceValue = cfg.acceleration_device || "auto"
+  const modelSourceValue = cfg.model_download_source || "modelscope"
+  const ocrEnabled = Boolean(cfg.ocr_enabled)
+  const aiIdleRaw = Number(cfg.ai_idle_minutes)
+  const aiIdleValue = Number.isInteger(aiIdleRaw) ? aiIdleRaw : 15
+  const aiResident = aiIdleValue === 0
+  const aiIdleLast = aiIdleValue > 0 ? aiIdleValue : 15
+  const uiIdleRaw = Number(cfg.ui_idle_minutes)
+  const uiIdleValue = Number.isInteger(uiIdleRaw) ? uiIdleRaw : 5
+  const uiResident = uiIdleValue === 0
+  const uiIdleLast = uiIdleValue > 0 ? uiIdleValue : 5
+  const uiIdleHint = uiResident
+    ? "当前：常驻内存"
+    : `当前：${uiIdleLast} 分钟后退出`
+  const cpuThreads = Number.isInteger(Number(cfg.cpu_threads))
+    ? Math.max(0, Number(cfg.cpu_threads))
+    : 0
+  const serverPort = Number(cfg.server_port) || 8989
+  const modelReady = Boolean(state.health?.translator_ready)
+  const modelStatusLabel = modelReady
+    ? "已就绪"
+    : state.health?.translator_status || state.startup_status || "准备中"
+  const sectionHidden = (tab) => (activeSettingsTab === tab ? "" : "hidden")
+  const provider = cfg.translation_provider === "api" ? "api" : "local"
+  const selectedModel = cfg.local_model || ""
+  const targetLanguage = cfg.target_language || "auto"
+  const apiBaseUrl = cfg.api_base_url || ""
+  const apiModel = cfg.api_model || ""
+  const apiKey = cfg.api_key || ""
+
+  return `
+    <main class="pt-pane pt-settings-pane">
+      <header class="pt-settings-masthead">
+        <div class="pt-settings-title-row">
+          <div>
+            <h1 id="settingsDialogTitle">设置</h1>
+            <p>让翻译、模型与快捷键都按你的方式工作。</p>
+          </div>
+          <div class="pt-page-head-actions">
+            <div class="pt-save-state" id="saveState" role="status" aria-live="polite" hidden>
+              <span class="pt-save-indicator" aria-hidden="true"></span>
+              <span id="saveLabel"></span>
+            </div>
+            ${
+              standalone
+                ? ""
+                : `<button class="pt-icon-btn pt-dialog-close" id="settingsCloseBtn" type="button" title="关闭设置" aria-label="关闭设置"><i data-lucide="x"></i></button>`
+            }
+          </div>
+        </div>
+        <nav class="pt-settings-tabs" role="tablist" aria-label="设置分组">
+          ${renderSettingsTab("appearance", "外观", "sun")}
+          ${renderSettingsTab("shortcuts", "快捷键", "keyboard")}
+          ${renderSettingsTab("language", "翻译与语言", "languages")}
+          ${renderSettingsTab("models", "模型与引擎", "boxes")}
+          ${renderSettingsTab("startup", "启动与资源", "power")}
+          ${renderSettingsTab("server", "本地服务", "network")}
+        </nav>
+      </header>
+
+      <div class="pt-settings-scroll" id="settingsScroll">
+        <div class="pt-settings-inner">
+          <section class="pt-settings-section" id="appearance" data-settings-section="appearance" ${sectionHidden("appearance")} aria-labelledby="themeHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="sun"></i></span>
+              <div>
+                <h2 id="themeHeading">外观</h2>
+                <p>让窗口以你习惯的明暗方式出现。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">界面主题</div>
+                  <div class="pt-row-desc">跟随系统，或固定为浅色 / 深色外观</div>
+                </div>
+                <div class="pt-row-control">
+                  <fieldset class="pt-theme-fieldset">
+                    <legend class="sr-only">界面主题</legend>
+                    ${renderPtThemeCard("system", "monitor", "跟随系统", themeValue)}
+                    ${renderPtThemeCard("light", "sun", "浅色", themeValue)}
+                    ${renderPtThemeCard("dark", "moon", "深色", themeValue)}
+                  </fieldset>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="shortcuts" data-settings-section="shortcuts" ${sectionHidden("shortcuts")} aria-labelledby="shortcutsHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="keyboard"></i></span>
+              <div>
+                <h2 id="shortcutsHeading">快捷键</h2>
+                <p>无需离开键盘，快速开始翻译或打开主界面。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">选中文字翻译</div>
+                  <div class="pt-row-desc">在任意应用中选中文字后按快捷键翻译</div>
+                </div>
+                <div class="pt-row-control">
+                  ${renderPtHotkeyPicker("hotkeyDisplay", cfg.hotkey_display, "hotkeyField", false, "选中文字翻译快捷键")}
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">选中文字翻译语言</div>
+                  <div class="pt-row-desc">划词快捷键使用的目标语言；默认跟随“翻译与语言”设置</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide pt-field-select">
+                    <select id="selectionTargetLanguage" aria-label="选中文字翻译语言">
+                      ${renderSelectionLanguageOptions(cfg.selection_target_language || "")}
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">打开主界面</div>
+                  <div class="pt-row-desc">从任意位置呼出文本翻译工作台，不进入设置</div>
+                </div>
+                <div class="pt-row-control">
+                  ${renderPtHotkeyPicker("mainWindowHotkeyDisplay", cfg.main_window_hotkey_display, "mainWindowHotkeyField", false, "打开主界面快捷键")}
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">截图翻译</div>
+                  <div class="pt-row-desc">框选屏幕区域，识别文字并自动翻译</div>
+                </div>
+                <div class="pt-row-control">
+                  ${renderPtSwitch("ocrEnabled", ocrEnabled, "启用截图翻译")}
+                  ${renderPtHotkeyPicker("ocrHotkeyDisplay", cfg.ocr_hotkey_display, "ocrHotkeyField", !ocrEnabled, "截图翻译快捷键")}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="language" data-settings-section="language" ${sectionHidden("language")} aria-labelledby="languageHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="languages"></i></span>
+              <div>
+                <h2 id="languageHeading">翻译与语言</h2>
+                <p>选择你希望译文使用的语言；源语言由模型自动判断。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">目标语言</div>
+                  <div class="pt-row-desc">自动互译保持中英互译；选择具体语言后，翻译、划词和 OCR 都译为该语言</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide pt-field-select">
+                    <select id="targetLanguage" aria-label="目标语言">
+                      ${renderLanguageOptions(targetLanguage)}
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="translationModeSection" data-settings-section="models" ${sectionHidden("models")} aria-labelledby="translationModeHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="arrow-right-left"></i></span>
+              <div>
+                <h2 id="translationModeHeading">翻译方式</h2>
+                <p>先决定使用本地模型还是模型 API；切换后点击底部“保存设置”生效。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row pt-row-provider">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">当前使用哪种模型</div>
+                  <div class="pt-row-desc"><strong>本地模型</strong>：离线、文本不出本机；<strong>模型 API</strong>：把原文发送到你配置的 OpenAI 兼容服务</div>
+                </div>
+                <div class="pt-row-control">
+                  <div class="pt-segmented pt-provider-segmented" role="radiogroup" aria-label="翻译方式">
+                    ${renderPtSegmentedOption("translation_provider", "local", provider === "local", "本地模型")}
+                    ${renderPtSegmentedOption("translation_provider", "api", provider === "api", "模型 API")}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="inference" data-settings-section="models" ${sectionHidden("models")} aria-labelledby="inferenceHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="cpu"></i></span>
+              <div>
+                <h2 id="inferenceHeading">推理引擎</h2>
+                <p>本地模型可以使用显卡或 CPU 推理；API 模式不占用本地显存。</p>
+              </div>
+              ${renderDeviceStatusBadge()}
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">硬件加速</div>
+                  <div class="pt-row-desc">自动选择可用显卡，加载失败时安全回退到 CPU</div>
+                </div>
+                <div class="pt-row-control">
+                  <div class="pt-segmented" role="radiogroup" aria-label="推理硬件加速">
+                    ${renderPtSegmentedOption("acceleration_device", "auto", deviceValue === "auto", "自动选择")}
+                    ${renderPtSegmentedOption("acceleration_device", "gpu", deviceValue === "gpu", "GPU 加速")}
+                    ${renderPtSegmentedOption("acceleration_device", "cpu", deviceValue === "cpu", "仅 CPU")}
+                  </div>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">CPU 线程数</div>
+                  <div class="pt-row-desc">0 表示自动检测；主要影响 CPU 推理速度</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field">
+                    <input id="cpuThreads" type="number" inputmode="numeric" min="0" max="256" step="1" value="${cpuThreads}" aria-label="CPU 线程数" />
+                    <span class="pt-field-suffix">线程</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="modelDownloadSection" data-settings-section="models" ${sectionHidden("models")} aria-labelledby="downloadHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="boxes"></i></span>
+              <div>
+                <h2 id="downloadHeading">翻译模型</h2>
+                <p>选择在本机运行的模型，或接入 OpenAI 兼容 API。</p>
+              </div>
+            </div>
+            <div class="pt-group ${provider === "api" ? "hidden" : ""}" id="localProviderFields">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">本地模型</div>
+                  <div class="pt-row-desc">只列出 models 目录下已安装的 GGUF 模型；切换后保存，宿主会重启引擎加载</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide pt-field-select">
+                    <select id="localModelSelect" aria-label="本地模型">
+                      <option value="">默认推荐模型（Hy-MT3-1.8B）</option>
+                      ${selectedModel ? `<option value="${escapeHtml(selectedModel)}" selected>${escapeHtml(selectedModel)}</option>` : ""}
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">当前引擎状态</div>
+                  <div class="pt-row-desc">模型缺失时不会自动联网下载，需要你在这里手动选择或下载</div>
+                </div>
+                <div class="pt-row-control">
+                  <span class="pt-model-status ${modelReady ? "" : "is-loading"}" id="modelStatus" title="${escapeHtml(modelStatusLabel)}">
+                    <span class="pt-model-check" aria-hidden="true"><i data-lucide="check"></i></span>
+                    <span id="modelStatusText">${escapeHtml(modelStatusLabel)}</span>
+                  </span>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">推荐模型下载</div>
+                  <div class="pt-row-desc">Hy-MT3-1.8B · Q4_K_M · 约 1.3GB。只有点击下方按钮才会开始下载。</div>
+                </div>
+                <div class="pt-row-control pt-download-control">
+                  <span class="pt-row-hint" id="modelDownloadProgress"></span>
+                  <button class="pt-btn pt-btn-ghost" id="downloadModelBtn" type="button"><i data-lucide="download"></i>下载推荐模型</button>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">下载来源</div>
+                  <div class="pt-row-desc">仅在你点击下载推荐模型时使用</div>
+                </div>
+                <div class="pt-row-control">
+                  <div class="pt-segmented" role="radiogroup" aria-label="模型下载来源">
+                    ${renderPtSegmentedOption("model_download_source", "modelscope", modelSourceValue === "modelscope", "魔搭 ModelScope")}
+                    ${renderPtSegmentedOption("model_download_source", "huggingface", modelSourceValue === "huggingface", "HuggingFace")}
+                    ${renderPtSegmentedOption("model_download_source", "custom", modelSourceValue === "custom", "自定义")}
+                  </div>
+                </div>
+              </div>
+              <div class="pt-row pt-extra ${modelSourceValue === "custom" ? "" : "hidden"}" id="customSourceField">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">自定义镜像地址</div>
+                  <div class="pt-row-desc">镜像根地址，或直接指向 .gguf 文件的链接</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide">
+                    <input id="modelDownloadBaseUrl" type="url" placeholder="https://mirror.example.com" value="${escapeHtml(cfg.model_download_base_url || "")}" aria-label="自定义模型下载地址" />
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">模型文件提示</div>
+                  <div class="pt-row-desc">可在 models 目录放入其他兼容 GGUF 文件并在上方选择；第三方模型效果取决于其是否兼容 Hy-MT3 指令格式</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="pt-group ${provider === "api" ? "" : "hidden"}" id="apiProviderFields">
+              <div class="pt-row pt-row-stack">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">API Base URL</div>
+                  <div class="pt-row-desc">OpenAI 兼容接口地址，例如 https://api.openai.com/v1</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide">
+                    <input id="apiBaseUrl" type="url" placeholder="https://api.openai.com/v1" value="${escapeHtml(apiBaseUrl)}" aria-label="API Base URL" />
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row pt-row-stack">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">API Key</div>
+                  <div class="pt-row-desc">仅保存在本机 settings.json，不会写入日志</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide">
+                    <input id="apiKey" type="password" autocomplete="off" placeholder="sk-..." value="${escapeHtml(apiKey)}" aria-label="API Key" />
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row pt-row-stack">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">API 模型名</div>
+                  <div class="pt-row-desc">由服务提供方支持；例如 gpt-4o-mini 或其他兼容模型</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field pt-field-wide">
+                    <input id="apiModel" type="text" placeholder="模型名称" value="${escapeHtml(apiModel)}" aria-label="API 模型名" />
+                  </label>
+                </div>
+              </div>
+              <div class="pt-row pt-provider-note">
+                <div class="pt-row-desc">API 模式会把原文发送到你填写的服务；截图 OCR 仍由本机 RapidOCR 完成。</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="startup" data-settings-section="startup" ${sectionHidden("startup")} aria-labelledby="startupHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="power"></i></span>
+              <div>
+                <h2 id="startupHeading">启动与资源</h2>
+                <p>决定 PopTrans 何时启动，以及何时释放内存。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">开机启动</div>
+                  <div class="pt-row-desc">登录 Windows 后在后台启动，仅显示托盘图标</div>
+                </div>
+                <div class="pt-row-control">
+                  ${renderPtSwitch("launchAtLogin", Boolean(cfg.launch_at_login), "开机启动")}
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">界面常驻内存</div>
+                  <div class="pt-row-desc">关闭窗口后保留界面进程，再次打开无需等待</div>
+                </div>
+                <div class="pt-row-control">
+                  <span class="pt-row-hint" id="uiIdleHint">${escapeHtml(uiIdleHint)}</span>
+                  ${renderPtSwitch("uiResidentToggle", uiResident, "界面常驻内存", `data-last-minutes="${uiIdleLast}"`)}
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">AI 引擎常驻内存</div>
+                  <div class="pt-row-desc">关闭后按空闲时间自动释放模型；下次翻译时自动重新加载</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field ${aiResident ? "is-disabled" : ""}" id="aiIdleField">
+                    <input id="aiIdleMinutes" type="number" inputmode="numeric" min="0" step="1" value="${aiIdleValue}" ${aiResident ? "disabled" : ""} aria-label="AI 引擎空闲分钟数" />
+                    <span class="pt-field-suffix">分钟</span>
+                  </label>
+                  ${renderPtSwitch("aiResidentToggle", aiResident, "AI 引擎常驻内存", `data-last-minutes="${aiIdleLast}"`)}
+                </div>
+              </div>
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">运行日志</div>
+                  <div class="pt-row-desc">仅排查问题时开启，日志开启后可能包含翻译文本预览</div>
+                </div>
+                <div class="pt-row-control">
+                  ${renderPtSwitch("loggingEnabled", Boolean(cfg.logging_enabled), "运行日志")}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="pt-settings-section" id="server" data-settings-section="server" ${sectionHidden("server")} aria-labelledby="serverHeading">
+            <div class="pt-section-head">
+              <span class="pt-section-icon" aria-hidden="true"><i data-lucide="network"></i></span>
+              <div>
+                <h2 id="serverHeading">本地服务</h2>
+                <p>供其他工具或脚本调用的本机 HTTP 接口。</p>
+              </div>
+            </div>
+            <div class="pt-group">
+              <div class="pt-row">
+                <div class="pt-row-copy">
+                  <div class="pt-row-title">服务端口</div>
+                  <div class="pt-row-desc">仅监听本机回环地址；修改后将自动重启本地 AI 服务</div>
+                </div>
+                <div class="pt-row-control">
+                  <label class="pt-field">
+                    <span class="pt-field-prefix">127.0.0.1:</span>
+                    <input id="serverPort" type="number" inputmode="numeric" min="1024" max="65535" step="1" value="${serverPort}" aria-label="本地服务端口" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <footer class="pt-settings-footer">
+        <div class="pt-footer-inner">
+          <div class="pt-footer-note">
+            <span class="pt-footer-dot" aria-hidden="true"></span>
+            <span id="saveStatus" class="pt-save-status" aria-live="polite">更改会在保存后立即生效</span>
+          </div>
+          <div class="pt-footer-actions">
+            <button id="cancelSettingsBtn" class="pt-btn pt-btn-ghost" type="button">${standalone ? "取消" : "返回"}</button>
+            <button id="saveBtn" class="pt-btn pt-btn-primary" type="button">保存设置</button>
+          </div>
+        </div>
+      </footer>
+    </main>
+  `
+}
+
+function markSettingsDirty() {
+  const box = document.querySelector("#saveState")
+  if (!box) return
+  if (saveStateHideTimer) {
+    clearTimeout(saveStateHideTimer)
+    saveStateHideTimer = null
+  }
+  box.hidden = false
+  box.classList.remove("is-saving")
+  box.classList.add("is-dirty")
+  const label = box.querySelector("#saveLabel")
+  if (label) label.textContent = "有未保存的更改"
+}
+
+function markSettingsSaving() {
+  const box = document.querySelector("#saveState")
+  if (!box) return
+  if (saveStateHideTimer) {
+    clearTimeout(saveStateHideTimer)
+    saveStateHideTimer = null
+  }
+  box.hidden = false
+  box.classList.remove("is-dirty")
+  box.classList.add("is-saving")
+  const label = box.querySelector("#saveLabel")
+  if (label) label.textContent = "正在保存…"
+}
+
+function markSettingsClean() {
+  const box = document.querySelector("#saveState")
+  if (!box) return
+  if (saveStateHideTimer) clearTimeout(saveStateHideTimer)
+  box.hidden = false
+  box.classList.remove("is-dirty", "is-saving")
+  const label = box.querySelector("#saveLabel")
+  if (label) label.textContent = "设置已保存"
+  saveStateHideTimer = setTimeout(() => {
+    const current = document.querySelector("#saveState")
+    if (
+      current &&
+      !current.classList.contains("is-dirty") &&
+      !current.classList.contains("is-saving")
+    ) {
+      current.hidden = true
+    }
+  }, 2600)
+}
+
+function bindSettingsNavigation() {
+  const scroll = document.querySelector("#settingsScroll")
+  const tabs = Array.from(document.querySelectorAll("[data-settings-tab]"))
+  if (!tabs.length) return
+
+  const activate = (tab) => {
+    const next = SETTINGS_TABS.includes(tab) ? tab : "appearance"
+    activeSettingsTab = next
+    tabs.forEach((button) => {
+      const selected = button.dataset.settingsTab === next
+      button.classList.toggle("is-active", selected)
+      button.setAttribute("aria-selected", String(selected))
+      button.tabIndex = selected ? 0 : -1
+    })
+    document.querySelectorAll("[data-settings-section]").forEach((section) => {
+      section.hidden = section.dataset.settingsSection !== next
+    })
+    if (scroll) scroll.scrollTop = 0
+  }
+
+  tabs.forEach((button, index) => {
+    button.addEventListener("click", () => activate(button.dataset.settingsTab))
+    button.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
+      event.preventDefault()
+      let nextIndex = index
+      if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length
+      else if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length
+      else if (event.key === "Home") nextIndex = 0
+      else if (event.key === "End") nextIndex = tabs.length - 1
+      tabs[nextIndex].focus()
+      activate(tabs[nextIndex].dataset.settingsTab)
+    })
+  })
+
+  activate(activeSettingsTab)
+}
+
+function beginFilePicker(input) {
+  if (!input) return
+  clearFilePickerPending()
+  filePickerPending = true
+  filePickerPendingTimer = setTimeout(() => {
+    filePickerPending = false
+    filePickerPendingTimer = null
+  }, 60000)
+  input.value = ""
+  input.click()
+}
+
+function clearFilePickerPending() {
+  filePickerPending = false
+  if (filePickerPendingTimer) {
+    clearTimeout(filePickerPendingTimer)
+    filePickerPendingTimer = null
+  }
+}
+
+function handleWindowFocusAfterPicker() {
+  if (!filePickerPending) return
+  setTimeout(clearFilePickerPending, 120)
+}
+
+function setSourceInputMode(mode) {
+  const next = mode === "image" ? "image" : "text"
+  state.manualTranslate.inputMode = next
+  syncSourceModeControls()
+  if (next === "text") {
+    document.querySelector("#sourceInput")?.focus()
+  } else {
+    document.querySelector("#ocrPickBtn")?.focus()
+  }
+}
+
+function syncSourceModeControls() {
+  const imageMode = state.manualTranslate.inputMode === "image"
+  const isBusy =
+    state.manualTranslate.isLoading || state.manualTranslate.ocrLoading
+  const textPane = document.querySelector("#textInputPane")
+  const imagePane = document.querySelector("#imageInputPane")
+  if (!textPane || !imagePane) return
+
+  textPane.classList.toggle("hidden", imageMode)
+  imagePane.classList.toggle("hidden", !imageMode)
+  document.querySelectorAll("[data-source-mode]").forEach((button) => {
+    const active = button.dataset.sourceMode === (imageMode ? "image" : "text")
+    button.classList.toggle("is-active", active)
+    button.setAttribute("aria-selected", String(active))
+    button.disabled = isBusy
+  })
+
+  const chip = document.querySelector("#sourceLangModeChip span:last-child")
+  if (chip) chip.textContent = imageMode ? "图片识别" : "自动检测"
+  const clearBtn = document.querySelector("#clearBtn")
+  if (clearBtn) clearBtn.hidden = imageMode
+  const charCount = document.querySelector("#charCount")
+  if (charCount) charCount.classList.toggle("hidden", imageMode)
+  const translateBtn = document.querySelector("#doTranslateBtn")
+  if (translateBtn) translateBtn.classList.toggle("hidden", imageMode)
+  document
+    .querySelector("#textShortcutHints")
+    ?.classList.toggle("hidden", imageMode)
+  document
+    .querySelector("#imageShortcutHints")
+    ?.classList.toggle("hidden", !imageMode)
+
+  const pickBtn = document.querySelector("#ocrPickBtn")
+  if (pickBtn) {
+    pickBtn.disabled = isBusy
+    pickBtn.textContent = state.manualTranslate.ocrLoading ? "识别中..." : "选择图片"
+  }
+  const dropTitle = document.querySelector("#ocrDropTitle")
+  if (dropTitle) {
+    dropTitle.textContent = state.manualTranslate.ocrLoading
+      ? "正在识别图片…"
+      : "把图片放到这里"
+  }
+  document
+    .querySelector("#ocrDropzone")
+    ?.classList.toggle("is-loading", state.manualTranslate.ocrLoading)
+}
+
+function renderSettingsWindow() {
+  app.innerHTML = `
+    <div class="pt-app pt-settings-window-app">
+      <header class="pt-titlebar" style="--wails-draggable: drag;">
+        <div class="pt-titlebar-left">
+          <span class="pt-titlebar-brand" aria-hidden="true"><i data-lucide="languages"></i></span>
+          <span class="pt-titlebar-title">设置</span>
+          <span class="pt-titlebar-context">PopTrans</span>
+        </div>
+        <div class="pt-titlebar-right">
+          <button class="pt-chrome-btn" id="settingsWindowMinBtn" type="button" title="最小化设置与主界面" aria-label="最小化设置与主界面"><i data-lucide="minus"></i></button>
+          <button class="pt-chrome-btn" id="settingsWindowCloseBtn" type="button" title="关闭设置" aria-label="关闭设置"><i data-lucide="x"></i></button>
+        </div>
+      </header>
+      <div class="pt-settings-window-body">
+        ${renderSettingsViewHTML({ standalone: true })}
+      </div>
+    </div>
+  `
+  document
+    .querySelector("#settingsWindowCloseBtn")
+    ?.addEventListener("click", () => {
+      setHotkeyRecording(false)
+      requestCloseSettingsWindow()
+    })
+  document
+    .querySelector("#settingsWindowMinBtn")
+    ?.addEventListener("click", minimizeSettingsWindow)
+  bindSettingsViewEvents()
+  bindSettingsNavigation()
+  updateEngineIndicators()
+  loadModelCatalog().catch(() => {})
+  if (healthTimer) clearInterval(healthTimer)
+  healthTimer = setInterval(refreshHealth, 1200)
+}
+
+async function openSettingsRequest() {
+  const bridge = window.go?.wailsui?.App?.OpenSettingsWindow
+  if (bridge) {
+    try {
+      await bridge()
+    } catch (error) {
+      console.warn("open settings window failed", error)
+    }
+    return
+  }
+  openSettingsDialog()
+}
+
+async function requestCloseSettingsWindow() {
+  const bridge = window.go?.wailsui?.App?.CloseSettingsWindow
+  if (bridge) {
+    try {
+      await bridge()
+      return
+    } catch (error) {
+      console.warn("close settings window failed", error)
+    }
+  }
+  if (!window.go && state.settings_window) {
+    window.close()
+  }
+}
+
+async function minimizeSettingsWindow() {
+  const bridge = window.go?.wailsui?.App?.MinimizeSettingsWindow
+  if (bridge) {
+    try {
+      await bridge()
+      return
+    } catch (error) {
+      console.warn("minimize settings window failed", error)
+    }
+  }
+  if (window.runtime?.WindowMinimise) WindowMinimise()
+}
+
+function renderHistoryDialogHTML() {
+  return `
+    <div class="pt-history-shell">
+      <header class="pt-history-head">
+        <div>
+          <h2 id="historyDialogTitle">翻译历史</h2>
+          <p>翻译成功后会保存在本机；可搜索、删除单条或清空全部。</p>
+        </div>
+        <button class="pt-icon-btn" id="historyCloseBtn" type="button" title="关闭翻译历史" aria-label="关闭翻译历史"><i data-lucide="x"></i></button>
+      </header>
+      <div class="pt-history-tools">
+        <label class="pt-history-search">
+          <i data-lucide="search"></i>
+          <input id="historySearch" type="search" placeholder="搜索原文或译文…" autocomplete="off" aria-label="搜索翻译历史" />
+        </label>
+        <span class="pt-history-count" id="historyCount"></span>
+        <button class="pt-btn pt-btn-ghost" id="clearHistoryBtn" type="button">清空全部</button>
+      </div>
+      <div class="pt-history-list" id="historyList"></div>
+    </div>
+  `
+}
+
+function formatHistoryTime(value) {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value || ""
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  })
+}
+
+function renderHistoryList() {
+  const list = document.querySelector("#historyList")
+  if (!list) return
+  const query = historyQuery.trim().toLowerCase()
+  const filtered = historyEntries.filter((entry) => {
+    if (!query) return true
+    return `${entry.source || ""}\n${entry.result || ""}`
+      .toLowerCase()
+      .includes(query)
+  })
+  const count = document.querySelector("#historyCount")
+  if (count) {
+    count.textContent = query
+      ? `${filtered.length} / ${historyEntries.length} 条`
+      : `${historyEntries.length} 条`
+  }
+  const clearBtn = document.querySelector("#clearHistoryBtn")
+  if (clearBtn) clearBtn.disabled = historyEntries.length === 0
+
+  if (!filtered.length) {
+    list.innerHTML = `
+      <div class="pt-history-empty">
+        <i data-lucide="${query ? "search" : "history"}"></i>
+        <strong>${query ? "没有匹配的历史记录" : "还没有翻译记录"}</strong>
+        <p>${query ? "换一个关键词试试。" : "完成一次翻译后，结果会自动出现在这里。"}</p>
+      </div>
+    `
+    createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+    return
+  }
+
+  list.innerHTML = filtered
+    .map((entry) => {
+      const providerLabel = entry.provider === "api" ? "模型 API" : "本地模型"
+      const targetLabel = languageLabel(entry.target_language || "auto")
+      const modeLabel = entry.mode === "selection" ? "划词" : "文本"
+      return `
+        <article class="pt-history-item">
+          <div class="pt-history-meta">
+            <span class="pt-history-provider">${providerLabel}</span>
+            <span>${escapeHtml(modeLabel)}</span>
+            <span>译为 ${escapeHtml(targetLabel)}</span>
+            <time>${escapeHtml(formatHistoryTime(entry.created_at))}</time>
+          </div>
+          <div class="pt-history-source">${escapeHtml(entry.source || "")}</div>
+          <div class="pt-history-result">${escapeHtml(entry.result || "")}</div>
+          <div class="pt-history-item-actions">
+            <button class="pt-icon-btn pt-history-delete" type="button" title="删除这条历史" aria-label="删除这条历史" data-history-action="delete" data-history-id="${escapeHtml(entry.id || "")}">
+              <i data-lucide="trash-2"></i>
+            </button>
+          </div>
+        </article>
+      `
+    })
+    .join("")
+  createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+}
+
+async function loadHistoryEntries() {
+  const list = document.querySelector("#historyList")
+  if (!list) return
+  list.innerHTML = `<div class="pt-history-empty"><span class="pt-spinner"></span><p>正在加载翻译历史…</p></div>`
+  try {
+    const api = window.go?.wailsui?.App
+    if (api?.ListTranslationHistory) {
+      const entries = await api.ListTranslationHistory()
+      historyEntries = Array.isArray(entries) ? entries : []
+    } else {
+      // Vite-only preview sample; production always has the Wails bridge.
+      historyEntries = [
+        {
+          id: "preview-local",
+          created_at: new Date().toISOString(),
+          source: "PopTrans provides fast and private translation.",
+          result: "PopTrans 提供快速而私密的翻译服务。",
+          provider: "local",
+          target_language: "zh",
+          mode: "workbench",
+        },
+        {
+          id: "preview-api",
+          created_at: new Date(Date.now() - 3600000).toISOString(),
+          source: "A good interface gets out of the way.",
+          result: "好的界面不会喧宾夺主。",
+          provider: "api",
+          target_language: "zh",
+          mode: "selection",
+        },
+      ]
+    }
+    renderHistoryList()
+  } catch (error) {
+    list.innerHTML = `<div class="pt-history-empty"><p>加载翻译历史失败：${escapeHtml(readableError(error))}</p></div>`
+  }
+}
+
+async function deleteHistoryEntry(id) {
+  if (!id) return
+  try {
+    await window.go?.wailsui?.App?.DeleteTranslationHistory?.(id)
+    historyEntries = historyEntries.filter((entry) => entry.id !== id)
+    renderHistoryList()
+  } catch (error) {
+    const list = document.querySelector("#historyList")
+    if (list) list.insertAdjacentHTML("afterbegin", `<div class="pt-history-error">删除失败：${escapeHtml(readableError(error))}</div>`)
+  }
+}
+
+async function clearHistoryEntries() {
+  if (!historyEntries.length) return
+  if (!window.confirm("确定清空全部翻译历史吗？此操作无法撤销。")) return
+  try {
+    await window.go?.wailsui?.App?.ClearTranslationHistory?.()
+    historyEntries = []
+    historyQuery = ""
+    const search = document.querySelector("#historySearch")
+    if (search) search.value = ""
+    renderHistoryList()
+  } catch (error) {
+    const list = document.querySelector("#historyList")
+    if (list) list.insertAdjacentHTML("afterbegin", `<div class="pt-history-error">清空失败：${escapeHtml(readableError(error))}</div>`)
+  }
+}
+
+function closeHistoryDialog() {
+  const dialog = document.querySelector("#historyDialog")
+  if (!dialog) return
+  if (dialog.open) dialog.close()
+  dialog.innerHTML = ""
+}
+
+function openHistoryDialog() {
+  const dialog = document.querySelector("#historyDialog")
+  if (!dialog || dialog.open) return
+  historyQuery = ""
+  dialog.innerHTML = renderHistoryDialogHTML()
+  dialog.querySelector("#historyCloseBtn")?.addEventListener("click", closeHistoryDialog)
+  dialog.querySelector("#clearHistoryBtn")?.addEventListener("click", clearHistoryEntries)
+  dialog.querySelector("#historySearch")?.addEventListener("input", (event) => {
+    historyQuery = event.currentTarget.value || ""
+    renderHistoryList()
+  })
+  dialog.querySelector("#historyList")?.addEventListener("click", (event) => {
+    const button = event.target?.closest?.('[data-history-action="delete"]')
+    if (button) deleteHistoryEntry(button.dataset.historyId)
+  })
+  dialog.showModal()
+  createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+  loadHistoryEntries()
+}
+
+function openSettingsDialog() {
+  const dialog = document.querySelector("#settingsDialog")
+  if (!dialog) return
+  state.settingsDialogOpen = true
+  if (dialog.open) return
+  dialog.innerHTML = renderSettingsViewHTML()
+  bindSettingsViewEvents()
+  bindSettingsNavigation()
+  createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+  updateEngineIndicators()
+  loadModelCatalog().catch(() => {})
+  dialog.showModal()
+  dialog.querySelector("#settingsCloseBtn")?.focus()
+}
+
+function closeSettingsDialog({ restoreTheme = true, notifyHost = true } = {}) {
+  const dialog = document.querySelector("#settingsDialog")
+  const wasHostMode = state.mode === "settings"
+  state.settingsDialogOpen = false
+  if (dialog?.open) dialog.close()
+  if (dialog) dialog.innerHTML = ""
+  if (restoreTheme) applyTheme(state.config?.theme || "system")
+  if (wasHostMode) state.mode = "translate"
+  if (wasHostMode && notifyHost && window.go?.wailsui?.App?.ShowTranslate) {
+    try {
+      const result = ShowTranslate()
+      if (result && typeof result.catch === "function") {
+        result.catch(() => {})
+      }
+    } catch {
+      // keep the locally closed state if the host is unavailable
+    }
+  }
+  requestAnimationFrame(() => {
+    if (document.querySelector(".pt-app")) {
+      document.querySelector("#openSettingsBtn")?.focus()
+    }
+  })
+}
+
+window.addEventListener("focus", handleWindowFocusAfterPicker)
 window.addEventListener("dragover", (event) => {
   event.preventDefault()
 })

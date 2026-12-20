@@ -31,8 +31,13 @@ MODEL_FILENAME = "Hy-MT3-1.8B-Q4_K_M.gguf"
 
 _BASE_DIR = os.fspath(application_dir())
 
-MODEL_DIR = os.path.join(_BASE_DIR, "models", "Hy-MT3-1.8B-GGUF")
+MODELS_DIR = os.path.join(_BASE_DIR, "models")
+MODEL_DIR = os.path.join(MODELS_DIR, "Hy-MT3-1.8B-GGUF")
 MODEL_PATH = os.path.join(MODEL_DIR, MODEL_FILENAME)
+# 推荐模型相对 models/ 的路径（供 /api/v1/models 与显式下载使用）。
+DEFAULT_MODEL_RELATIVE_PATH = f"{os.path.basename(MODEL_DIR)}/{MODEL_FILENAME}"
+# 推荐模型的大致体积，用于下载进度的初始总量（真正下载时会以远端 Content-Length 为准）。
+MODEL_SIZE_BYTES = 1348432160
 
 MODEL_SOURCE_MODELSCOPE = "modelscope"
 MODEL_SOURCE_HUGGINGFACE = "huggingface"
@@ -41,7 +46,7 @@ MODELSCOPE_BASE_URL = "https://modelscope.cn"
 HF_ENDPOINT = "https://huggingface.co"
 os.environ.setdefault("HF_ENDPOINT", HF_ENDPOINT)
 
-# 离线模式开关：设置环境变量 POPTRANS_OFFLINE=1 时禁止联网下载（其余情况本地缺模型即自动下载）。
+# 离线模式标记（保留以兼容旧配置）；启动时不再自动下载任何模型。
 _OFFLINE_MODE = os.environ.get("POPTRANS_OFFLINE", "").strip() == "1"
 
 # Hy-MT3 推荐参数
@@ -106,6 +111,65 @@ def _resolve_model_url(source: str, base_url: str = "") -> Tuple[str, str]:
         f"{MODELSCOPE_BASE_URL}/models/{MODELSCOPE_MODEL_ID}/resolve/master/{MODEL_FILENAME}",
         "魔搭 ModelScope",
     )
+
+
+# ── settings.json 读取 ─────────────────────────────────────
+
+
+def _load_settings() -> dict:
+    """Read settings.json leniently; never raise for missing/invalid files."""
+    try:
+        path = settings_path()
+        if not os.path.exists(path):
+            return {}
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _read_translation_provider() -> str:
+    """Return the configured translation provider: "local" or "api" (default local)."""
+    raw = str(_load_settings().get("translation_provider") or "").strip().lower()
+    if raw == "api":
+        return "api"
+    return "local"
+
+
+def _read_local_model_setting() -> str:
+    """Return the configured local model path relative to models/ ("" = default)."""
+    raw = _load_settings().get("local_model")
+    if raw is None:
+        return ""
+    return str(raw).strip()
+
+
+def _read_target_language() -> Optional[str]:
+    """Return configured target language, or None for automatic mode.
+
+    Empty, "auto" and unsupported values all degrade to None (automatic
+    Chinese/English detection) instead of making startup fail.
+    """
+    raw = _load_settings().get("target_language")
+    if raw is None:
+        return None
+    try:
+        return normalize_target_language(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_api_config() -> dict:
+    """Read OpenAI-compatible API settings. The key is never logged."""
+    data = _load_settings()
+    return {
+        "base_url": str(data.get("api_base_url") or "").strip().rstrip("/"),
+        "api_key": str(data.get("api_key") or "").strip(),
+        "model": str(data.get("api_model") or "").strip(),
+    }
+
+
 # 长文翻译：上下文窗口有限（n_ctx=1536）。单次请求必须同时容纳
 # prompt 模板、源文与译文，源文过长时要么触发 "requested tokens exceed
 # context window" 报错，要么输出被 max_tokens 截断。因此：
@@ -324,6 +388,52 @@ def normalize_target_language(target_lang: Optional[str]) -> Optional[str]:
     )
 
 
+_CJK_TEXT_RE = re.compile(r'[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]')
+
+
+def supported_languages() -> list:
+    """Return the supported language catalog for /health and settings UIs."""
+    return [
+        {
+            "code": code,
+            "name": name,
+            "english_name": LANG_NAMES_EN.get(code, name),
+        }
+        for code, name in LANG_NAMES.items()
+    ]
+
+
+def resolve_target_language(target_lang: Optional[str] = None) -> Optional[str]:
+    """Resolve the effective target language.
+
+    An explicit non-empty parameter always wins (and is still validated).
+    None/empty means "use configured target_language", which itself becomes
+    None (automatic mode) when unset/auto/unsupported.
+    """
+    if target_lang is not None and str(target_lang).strip():
+        return normalize_target_language(target_lang)
+    return _read_target_language()
+
+
+def is_chinese_text(text: str) -> bool:
+    """Return True when CJK characters make up more than 30% of the text."""
+    if not text:
+        return False
+    cjk_chars = len(_CJK_TEXT_RE.findall(text))
+    total_chars = len(text.replace(" ", "").replace("\n", "").replace("\t", ""))
+    if total_chars == 0:
+        return False
+    return (cjk_chars / total_chars) > 0.3
+
+
+def resolve_target_code(text: str, target_lang: Optional[str] = None) -> str:
+    """Return the concrete target language code, applying auto CN/EN direction."""
+    normalized = resolve_target_language(target_lang)
+    if normalized:
+        return normalized
+    return "en" if is_chinese_text(text) else "zh"
+
+
 # 翻译 prompt 模板
 PROMPT_TEMPLATE = (
     "Translate the following text into {target_lang}. Note that you should "
@@ -529,6 +639,165 @@ def _resolve_n_threads(configured: Optional[int] = None) -> int:
     return max(1, os.cpu_count() or 4)
 
 
+# ── 本地模型选择与扫描 ──────────────────────────────────────
+
+
+def normalize_model_relative_path(raw) -> Optional[str]:
+    """Validate a local_model value as a safe relative .gguf path.
+
+    Returns a normalized forward-slash relative path, or None when the value
+    is absolute, escapes models/ via ``..``, or is not a .gguf file.
+    """
+    if raw is None or isinstance(raw, (dict, list, tuple, set, bool)):
+        return None
+    value = str(raw).strip().replace("\\", "/")
+    if not value or "\x00" in value:
+        return None
+    if value.startswith("/") or re.match(r"^[A-Za-z]:", value):
+        return None
+
+    parts = []
+    for segment in value.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            return None
+        parts.append(segment)
+    if not parts:
+        return None
+    normalized = "/".join(parts)
+    if not normalized.lower().endswith(".gguf"):
+        return None
+    return normalized
+
+
+def _is_within_root(root_real: str, candidate_real: str) -> bool:
+    root_cmp = os.path.normcase(root_real)
+    candidate_cmp = os.path.normcase(candidate_real)
+    try:
+        return os.path.commonpath([root_cmp, candidate_cmp]) == root_cmp
+    except ValueError:
+        return False
+
+
+def resolve_local_model_path(
+    local_model=None,
+    models_root=None,
+    default_path=None,
+) -> Optional[str]:
+    """Resolve the selected local model to an existing file, or None.
+
+    Empty/None selects the existing default MODEL_PATH. Non-empty values must
+    be relative .gguf paths under models/; absolute paths, traversal and
+    non-.gguf names are treated as missing.
+    """
+    raw = "" if local_model is None else str(local_model).strip()
+    if not raw:
+        candidate = os.fspath(default_path) if default_path is not None else MODEL_PATH
+        try:
+            return os.path.realpath(candidate) if os.path.isfile(candidate) else None
+        except OSError:
+            return None
+
+    relative = normalize_model_relative_path(raw)
+    if relative is None:
+        return None
+    root = os.fspath(models_root) if models_root is not None else MODELS_DIR
+    try:
+        root_real = os.path.realpath(root)
+        candidate = os.path.join(root_real, *relative.split("/"))
+        candidate_real = os.path.realpath(candidate)
+    except (OSError, ValueError):
+        return None
+    if not _is_within_root(root_real, candidate_real):
+        return None
+    try:
+        if not os.path.isfile(candidate_real):
+            return None
+    except OSError:
+        return None
+    return candidate_real
+
+
+def active_model_relative_path() -> Optional[str]:
+    """Return the configured local model as a relative path (default when empty)."""
+    raw = _read_local_model_setting()
+    if not raw:
+        return DEFAULT_MODEL_RELATIVE_PATH
+    return normalize_model_relative_path(raw)
+
+
+def _model_display_name(relative_path: str) -> str:
+    stem = relative_path[:-5] if relative_path.lower().endswith(".gguf") else relative_path
+    return stem.replace("/", " / ")
+
+
+def scan_installed_models(models_root=None, active_relative="__auto__") -> list:
+    """Scan models/**/*.gguf and describe installed local models."""
+    root = os.fspath(models_root) if models_root is not None else MODELS_DIR
+    if active_relative == "__auto__":
+        active_relative = active_model_relative_path()
+    active_key = active_relative.casefold() if isinstance(active_relative, str) else None
+    recommended_key = DEFAULT_MODEL_RELATIVE_PATH.casefold()
+
+    if not os.path.isdir(root):
+        return []
+
+    models = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort(key=str.lower)
+        for filename in sorted(filenames, key=str.lower):
+            if not filename.lower().endswith(".gguf"):
+                continue
+            full = os.path.join(dirpath, filename)
+            try:
+                relative = os.path.relpath(full, root).replace(os.sep, "/")
+            except ValueError:
+                continue
+            normalized = normalize_model_relative_path(relative)
+            if normalized is None:
+                continue
+            resolved = resolve_local_model_path(normalized, models_root=root)
+            if resolved is None:
+                continue
+            try:
+                size = os.path.getsize(resolved)
+            except OSError:
+                continue
+            key = normalized.casefold()
+            models.append(
+                {
+                    "relative_path": normalized,
+                    "path": normalized,
+                    "name": filename,
+                    "filename": filename,
+                    "display_name": _model_display_name(normalized),
+                    "size": size,
+                    "size_bytes": size,
+                    "active": key == active_key,
+                    "installed": True,
+                    "is_active": key == active_key,
+                    "is_recommended": key == recommended_key,
+                }
+            )
+    models.sort(key=lambda item: item["relative_path"].lower())
+    return models
+
+
+def is_local_model_missing() -> bool:
+    """Return True when the configured local model cannot be resolved."""
+    return resolve_local_model_path(_read_local_model_setting()) is None
+
+
+def _emit_progress(on_progress, downloaded, total) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(int(downloaded), int(total))
+    except Exception as exc:  # progress reporting must never abort a download
+        logger.debug("模型下载进度回调失败: %s", exc)
+
+
 class Translator:
     """Hy-MT3-1.8B 翻译引擎封装（使用 llama-cpp-python）"""
 
@@ -538,6 +807,8 @@ class Translator:
     def __init__(self):
         self.ready = False
         self._model = None
+        self._model_path = None
+        self._model_missing = False
         self._setup_lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -552,6 +823,10 @@ class Translator:
     @property
     def status(self) -> str:
         return self._status_message
+
+    @property
+    def model_missing(self) -> bool:
+        return bool(self._model_missing)
 
     @property
     def device_info(self) -> dict:
@@ -590,17 +865,19 @@ class Translator:
 
         with self._setup_lock:
             try:
-                # 本地缺少模型时，按配置的下载源自动下载
-                if not os.path.exists(MODEL_PATH):
-                    if _OFFLINE_MODE:
-                        raise FileNotFoundError(
-                            f"模型文件未找到: {MODEL_PATH}\n"
-                            "当前为离线模式（POPTRANS_OFFLINE=1），已禁止联网下载。"
-                            "请将模型文件放置到上述路径，或取消离线模式后重试。"
-                        )
-                    update_status("首次使用需下载 Hy-MT3 模型（约 1.26GB）...")
-                    self._download_model(update_status)
+                self.ready = False
+                self._model_missing = False
+                # 启动时不再自动下载：本地模型缺失/无效时快速进入明确状态。
+                selected_path = resolve_local_model_path(_read_local_model_setting())
+                if selected_path is None:
+                    self._model_path = None
+                    self._model_missing = True
+                    update_status("未配置本地模型，请在设置中选择或下载模型")
+                    if on_ready:
+                        on_ready(False)
+                    return
 
+                self._model_path = selected_path
                 update_status("正在加载翻译模型...")
                 self._load_model()
                 loaded_status = self._status_message
@@ -620,7 +897,7 @@ class Translator:
                 if on_ready:
                     on_ready(False)
 
-    def _download_model(self, update_status):
+    def _download_model(self, update_status, on_progress=None):
         """按配置下载源下载 Hy-MT3 GGUF 模型（支持断点续传、重试）"""
         import requests
 
@@ -639,7 +916,7 @@ class Translator:
             raise RuntimeError(f"模型下载地址不安全，已拒绝: {e}") from e
 
         # 探测文件大小（最多重试 5 次）
-        total_size = 1348432160
+        total_size = MODEL_SIZE_BYTES
         for attempt in range(1, 6):
             try:
                 with _request_with_validated_redirects(
@@ -677,6 +954,7 @@ class Translator:
                 existing = os.path.getsize(part_path)
                 if existing >= total_size:
                     os.replace(part_path, MODEL_PATH)
+                    _emit_progress(on_progress, total_size, total_size)
                     update_status("模型下载完成")
                     return
 
@@ -685,6 +963,7 @@ class Translator:
             if existing > 0:
                 headers["Range"] = f"bytes={existing}-"
                 mode = "ab"
+            _emit_progress(on_progress, existing, total_size)
 
             response = None
             try:
@@ -710,6 +989,7 @@ class Translator:
                     # 不支持 Range，只能从头再来
                     existing = 0
                     mode = "wb"
+                    _emit_progress(on_progress, 0, total_size)
                     update_status("服务器不支持断点续传，从头开始下载...")
                 elif response.status_code == 416:
                     # .part 文件偏移超出远端大小或 Range 校验失败，清理后从头重下
@@ -734,6 +1014,7 @@ class Translator:
                         f.write(chunk)
                         downloaded += len(chunk)
                         fsync_counter += len(chunk)
+                        _emit_progress(on_progress, downloaded, total_size)
                         # 每写入约 10 MB 做一次 fsync，确保断点可靠
                         if fsync_counter >= 10 * 1024 * 1024:
                             f.flush()
@@ -751,6 +1032,7 @@ class Translator:
 
                 if downloaded >= total_size:
                     os.replace(part_path, MODEL_PATH)
+                    _emit_progress(on_progress, total_size, total_size)
                     update_status("模型下载完成")
                     return
 
@@ -778,6 +1060,12 @@ class Translator:
 
     def _load_model(self):
         """加载 llama-cpp-python 模型，支持根据配置启用显卡加速并在异常时自动回退 CPU"""
+        model_path = (
+            self._model_path
+            or resolve_local_model_path(_read_local_model_setting())
+            or MODEL_PATH
+        )
+        self._model_path = model_path
         # PyInstaller 打包后，需要手动设置 DLL 路径
         if getattr(sys, 'frozen', False):
             import ctypes
@@ -798,7 +1086,7 @@ class Translator:
 
         def load_llama(n_gpu_layers: int):
             common_kwargs = {
-                "model_path": MODEL_PATH,
+                "model_path": model_path,
                 "n_ctx": MODEL_N_CTX,
                 "n_gpu_layers": n_gpu_layers,
                 "n_threads": n_threads,
@@ -826,7 +1114,8 @@ class Translator:
             can_gpu = False
 
         logger.info(
-            "加载翻译模型: 配置偏好=%s, 线程数=%d(配置=%d), 环境支持GPU卸载=%s",
+            "加载翻译模型: %s, 配置偏好=%s, 线程数=%d(配置=%d), 环境支持GPU卸载=%s",
+            os.path.basename(model_path),
             preference,
             n_threads,
             configured_threads,
@@ -954,7 +1243,7 @@ class Translator:
             return None, "文本为空"
 
         try:
-            normalized_target = normalize_target_language(target_lang)
+            normalized_target = resolve_target_language(target_lang)
         except ValueError as error:
             return None, str(error)
 
@@ -1020,11 +1309,11 @@ class Translator:
             return
 
         try:
-            normalized_target = normalize_target_language(target_lang)
+            normalized_target = resolve_target_language(target_lang)
             if normalized_target:
                 target_code = normalized_target
             else:
-                target_code = "en" if self._is_chinese(text) else "zh"
+                target_code = "en" if is_chinese_text(text) else "zh"
 
             chunks, split = _split_long_text(text, token_counter=self._count_tokens)
             with self._infer_lock:
@@ -1055,14 +1344,15 @@ class Translator:
         判断文本是否主要为中文。
         如果中文字符占比超过 30%，视为中文文本。
         """
-        if not text:
-            return False
-        cjk_chars = len(self._CJK_PATTERN.findall(text))
-        # 去除空白字符后的总字符数
-        total_chars = len(text.replace(" ", "").replace("\n", "").replace("\t", ""))
-        if total_chars == 0:
-            return False
-        return (cjk_chars / total_chars) > 0.3
+        return is_chinese_text(text)
+
+    def chat_completion(
+        self,
+        text: str,
+        target_lang: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Non-streaming chat completion helper; returns (content, error)."""
+        return self.translate(text, target_lang)
 
     def _get_cached_translation(self, cache_key) -> Optional[str]:
         """返回缓存中的翻译结果，并在命中时刷新 LRU 顺序。"""

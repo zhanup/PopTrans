@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,31 +17,40 @@ import (
 	"translate-plugin/internal/config"
 	applog "translate-plugin/internal/logging"
 	win "translate-plugin/internal/platform/windows"
+	"translate-plugin/internal/translationhistory"
 	"translate-plugin/internal/uidaemon"
 )
 
 const (
-	mainWindowClass = "TranslateGoMainWindow"
-	trayIconID      = 1001
-	hotkeyTranslate = 2001
-	hotkeyOCR       = 2002
+	mainWindowClass  = "TranslateGoMainWindow"
+	trayIconID       = 1001
+	hotkeyTranslate  = 2001
+	hotkeyOCR        = 2002
+	hotkeyMainWindow = 2003
 
-	menuIDStatus    = 3001
-	menuIDHotkey    = 3002
-	menuIDOCR       = 3003
-	menuIDExit      = 3004
-	menuIDToggleOCR = 3005
-	menuIDSettings  = 3006
-	menuIDTranslate = 3007
+	menuIDStatus      = 3001
+	menuIDHotkey      = 3002
+	menuIDOCR         = 3003
+	menuIDExit        = 3004
+	menuIDToggleOCR   = 3005
+	menuIDSettings    = 3006
+	menuIDTranslate   = 3007
+	menuIDSettingsKey = 3008
 
-	wmTray           = win.WmApp + 1
-	wmTranslateDone  = win.WmApp + 2
-	wmTranslateError = win.WmApp + 3
-	wmBackendStatus  = win.WmApp + 4
-	wmTranslateLoad  = win.WmApp + 5
-	wmSettingsClosed = win.WmApp + 6
-	wmHotkeyPause    = win.WmApp + 7
-	wmHotkeyResume   = win.WmApp + 8
+	wmTray                 = win.WmApp + 1
+	wmTranslateDone        = win.WmApp + 2
+	wmTranslateError       = win.WmApp + 3
+	wmBackendStatus        = win.WmApp + 4
+	wmTranslateLoad        = win.WmApp + 5
+	wmLegacySettingsClosed = win.WmApp + 6
+	wmHotkeyPause          = win.WmApp + 7
+	wmHotkeyResume         = win.WmApp + 8
+	wmConfigSaved          = win.WmApp + 9
+	wmMainWindowHidden     = win.WmApp + 10
+	wmOpenSettingsWindow   = win.WmApp + 11
+	wmSettingsWindowReady  = win.WmApp + 12
+	wmSettingsWindowClosed = win.WmApp + 13
+	wmMinimizeMainWindow   = win.WmApp + 14
 )
 
 var (
@@ -52,15 +62,21 @@ var (
 )
 
 type App struct {
-	baseDir          string
-	cfg              config.Config
-	client           *backend.Client
-	supervisor       *backend.Supervisor
-	hwnd             win.HWND
-	icon             win.HWND
-	overlay          *SelectionOverlay
-	ui               *uidaemon.Manager
-	hotkeysSuspended bool
+	baseDir                string
+	cfg                    config.Config
+	client                 *backend.Client
+	supervisor             *backend.Supervisor
+	hwnd                   win.HWND
+	icon                   win.HWND
+	overlay                *SelectionOverlay
+	ui                     *uidaemon.Manager
+	hotkeysSuspended       bool
+	hotkeyRecording        bool
+	mainWindowHotkeyActive bool
+	settingsWindowOpen     bool
+	settingsWindowHWND     win.HWND
+	settingsWindowMainHWND win.HWND
+	settingsWindowCmd      *exec.Cmd
 	// autostart marks a login-triggered launch (--autostart): warm the AI
 	// engine in the background but skip the startup UI window so the process
 	// only appears in the tray.
@@ -98,14 +114,18 @@ func New() (*App, error) {
 		return nil, err
 	}
 	log.Printf(
-		"app config loaded: base_dir=%s hotkey=%q hotkey_display=%q ocr_enabled=%t ocr_hotkey=%q ocr_hotkey_display=%q server_port=%d",
+		"app config loaded: base_dir=%s hotkey=%q hotkey_display=%q main_window_hotkey=%q main_window_hotkey_display=%q ocr_enabled=%t ocr_hotkey=%q ocr_hotkey_display=%q server_port=%d provider=%q target_language=%q",
 		baseDir,
 		cfg.Hotkey,
 		cfg.HotkeyDisplay,
+		cfg.MainWindowHotkey,
+		cfg.MainWindowHotkeyDisplay,
 		cfg.OcrEnabled,
 		cfg.OcrHotkey,
 		cfg.OcrHotkeyDisplay,
 		cfg.ServerPort,
+		cfg.TranslationProvider,
+		cfg.TargetLanguage,
 	)
 
 	client := backend.NewClient(config.BackendURL(cfg.ServerPort))
@@ -163,8 +183,7 @@ func (a *App) Run() error {
 
 	if err := a.registerHotkeys(); err != nil {
 		log.Printf("app register hotkeys failed: %v", err)
-		win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
-		win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+		a.unregisterHotkeys()
 		win.DeleteTrayIcon(a.hwnd, trayIconID)
 		win.DestroyWindow(a.hwnd)
 		return err
@@ -186,6 +205,7 @@ func (a *App) Run() error {
 		}()
 	}
 
+	go a.monitorClickOutsideApp()
 	_, err = win.MessageLoop()
 	log.Printf("app message loop exited: %v", err)
 	return err
@@ -193,6 +213,7 @@ func (a *App) Run() error {
 
 func (a *App) Close() {
 	log.Printf("app close start")
+	a.closeSettingsWindowForExit()
 	a.startupCancelMu.Lock()
 	if a.startupCancel != nil {
 		a.startupCancel()
@@ -205,8 +226,7 @@ func (a *App) Close() {
 	if a.ui != nil {
 		a.ui.Stop()
 	}
-	win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
-	win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+	a.unregisterHotkeys()
 	win.DeleteTrayIcon(a.hwnd, trayIconID)
 	a.cancelBackendIdleStop()
 	a.supervisor.Stop()
@@ -214,21 +234,44 @@ func (a *App) Close() {
 }
 
 func (a *App) registerHotkeys() error {
+	a.mainWindowHotkeyActive = false
+
 	mainHotkey, err := win.ParseHotkey(a.cfg.Hotkey)
 	if err != nil {
 		return fmt.Errorf("parse main hotkey: %w", err)
 	}
 	if err := win.RegisterHotKey(a.hwnd, hotkeyTranslate, mainHotkey); err != nil {
-		return err
+		return fmt.Errorf("register main hotkey: %w", err)
 	}
 	log.Printf("app main hotkey registered: expr=%q modifiers=%d keycode=%d", a.cfg.Hotkey, mainHotkey.Modifiers, mainHotkey.KeyCode)
 
 	if a.cfg.OcrEnabled {
-		return a.registerOCRHotkey()
+		if err := a.registerOCRHotkey(); err != nil {
+			a.unregisterHotkeys()
+			return err
+		}
+	} else {
+		log.Printf("app ocr hotkey skipped: disabled in config")
 	}
-	log.Printf("app ocr hotkey skipped: disabled in config")
 
+	a.registerMainWindowHotkey()
 	return nil
+}
+
+// registerMainWindowHotkey registers the shortcut that opens the main
+// workbench. It is optional: a conflict must not prevent the host from starting.
+func (a *App) registerMainWindowHotkey() {
+	hotkey, err := win.ParseHotkey(a.cfg.MainWindowHotkey)
+	if err != nil {
+		log.Printf("app main window hotkey invalid, staying inactive: expr=%q err=%v", a.cfg.MainWindowHotkey, err)
+		return
+	}
+	if err := win.RegisterHotKey(a.hwnd, hotkeyMainWindow, hotkey); err != nil {
+		log.Printf("app main window hotkey unavailable, staying inactive: expr=%q err=%v", a.cfg.MainWindowHotkey, err)
+		return
+	}
+	a.mainWindowHotkeyActive = true
+	log.Printf("app main window hotkey registered: expr=%q modifiers=%d keycode=%d", a.cfg.MainWindowHotkey, hotkey.Modifiers, hotkey.KeyCode)
 }
 
 func (a *App) registerOCRHotkey() error {
@@ -237,29 +280,51 @@ func (a *App) registerOCRHotkey() error {
 		return fmt.Errorf("parse ocr hotkey: %w", err)
 	}
 	if err := win.RegisterHotKey(a.hwnd, hotkeyOCR, ocrHotkey); err != nil {
-		return err
+		return fmt.Errorf("register ocr hotkey: %w", err)
 	}
 	log.Printf("app ocr hotkey registered: expr=%q modifiers=%d keycode=%d", a.cfg.OcrHotkey, ocrHotkey.Modifiers, ocrHotkey.KeyCode)
 	return nil
 }
 
 func (a *App) suspendHotkeys() {
-	if a.hotkeysSuspended {
-		return
+	a.hotkeyRecording = true
+	if err := a.applyHotkeySuspension(); err != nil {
+		log.Printf("suspend hotkeys for recording: %v", err)
 	}
-	a.unregisterHotkeys()
-	a.hotkeysSuspended = true
-	log.Printf("app hotkeys suspended")
 }
 
 func (a *App) resumeHotkeys() error {
+	a.hotkeyRecording = false
+	return a.applyHotkeySuspension()
+}
+
+// applyHotkeySuspension joins the independent reasons for pausing global
+// shortcuts. Recording inside the settings window must not re-enable them while
+// that window is still modal.
+func (a *App) applyHotkeySuspension() error {
+	shouldSuspend := a.hotkeyRecording || a.settingsWindowOpen
+	if shouldSuspend {
+		if !a.hotkeysSuspended ||
+			(a.settingsWindowOpen && !a.hotkeyRecording && !a.mainWindowHotkeyActive) {
+			a.unregisterHotkeys()
+			if a.settingsWindowOpen && !a.hotkeyRecording {
+				// Keep only the "open main/settings" shortcut available while the
+				// settings window is open. It focuses settings instead of the
+				// blocked main workbench. Translation and OCR shortcuts stay off.
+				a.registerMainWindowHotkey()
+			}
+			a.hotkeysSuspended = true
+			log.Printf("app hotkeys suspended (settings=%t recording=%t mainShortcut=%t)", a.settingsWindowOpen, a.hotkeyRecording, a.mainWindowHotkeyActive)
+		}
+		return nil
+	}
 	if !a.hotkeysSuspended {
 		return nil
 	}
-
 	a.unregisterHotkeys()
 	if err := a.registerHotkeys(); err != nil {
 		a.unregisterHotkeys()
+		a.hotkeysSuspended = true
 		return err
 	}
 	a.hotkeysSuspended = false
@@ -270,6 +335,8 @@ func (a *App) resumeHotkeys() error {
 func (a *App) unregisterHotkeys() {
 	win.UnregisterHotKey(a.hwnd, hotkeyTranslate)
 	win.UnregisterHotKey(a.hwnd, hotkeyOCR)
+	win.UnregisterHotKey(a.hwnd, hotkeyMainWindow)
+	a.mainWindowHotkeyActive = false
 }
 
 func (a *App) restoreConfig(prev config.Config, keepSuspended bool) {
@@ -383,7 +450,14 @@ func (a *App) handleTranslate() {
 			a.setStatus(status)
 		}, func(reqCtx context.Context) error {
 			var translateErr error
-			result, translateErr = a.client.Translate(reqCtx, text)
+			// An empty selection target means "follow the global target
+			// language" in the backend; a non-empty value overrides it for the
+			// selected-text shortcut only.
+			result, translateErr = a.client.TranslateWithTarget(
+				reqCtx,
+				text,
+				strings.TrimSpace(a.cfg.SelectionTargetLanguage),
+			)
 			return translateErr
 		})
 		if err != nil {
@@ -395,6 +469,20 @@ func (a *App) handleTranslate() {
 
 		elapsedMS := time.Since(startedAt).Milliseconds()
 		log.Printf("app translate success: elapsed_ms=%d result_chars=%d preview=%q", elapsedMS, len(result), previewText(result, 120))
+		historyProvider := a.cfg.TranslationProvider
+		historyTarget := a.cfg.SelectionTargetLanguage
+		if historyTarget == "" {
+			historyTarget = a.cfg.TargetLanguage
+		}
+		if _, historyErr := translationhistory.Add(a.baseDir, translationhistory.Entry{
+			Source:         text,
+			Result:         strings.TrimSpace(result),
+			Provider:       historyProvider,
+			TargetLanguage: historyTarget,
+			Mode:           "selection",
+		}); historyErr != nil {
+			log.Printf("append selection translation history failed: %v", historyErr)
+		}
 		a.setStatus("就绪")
 		a.pushResult(text, result, elapsedMS)
 	}()
@@ -598,13 +686,19 @@ func (a *App) showTrayMenu() {
 	if a.cfg.OcrEnabled {
 		ocrToggleText = "禁用 OCR"
 	}
+	mainWindowHotkeyText := a.cfg.MainWindowHotkeyDisplay
+	if !a.mainWindowHotkeyActive {
+		mainWindowHotkeyText += "（未生效）"
+	}
 
 	items := []win.MenuItem{
 		{ID: menuIDStatus, Text: "状态: " + a.status, Disabled: true},
 		{ID: menuIDHotkey, Text: "翻译快捷键: " + a.cfg.HotkeyDisplay, Disabled: true},
 		{ID: menuIDOCR, Text: "OCR 快捷键: " + a.cfg.OcrHotkeyDisplay, Disabled: true},
+		{ID: menuIDSettingsKey, Text: "打开主界面快捷键: " + mainWindowHotkeyText, Disabled: true},
 		{Separator: true},
-		{ID: menuIDTranslate, Text: "文本翻译"},
+		{ID: menuIDTranslate, Text: "打开主界面"},
+		{ID: menuIDSettings, Text: "设置"},
 		{ID: menuIDToggleOCR, Text: ocrToggleText},
 		{Separator: true},
 		{ID: menuIDExit, Text: "退出"},
@@ -613,12 +707,120 @@ func (a *App) showTrayMenu() {
 }
 
 func (a *App) openTranslate() {
+	if a.rejectMainWhileSettingsOpen() {
+		return
+	}
 	if err := a.showWailsTranslate(); err != nil {
 		log.Printf("app show wails translate failed: %v", err)
 		a.setStatus("翻译窗口启动失败")
 		return
 	}
 	log.Printf("app show wails translate success")
+}
+
+// handleOpenShortcut implements the Ctrl+Alt+S behavior: focus the settings
+// window when it is open, otherwise open the main workbench.
+func (a *App) handleOpenShortcut() {
+	if a.settingsWindowOpen {
+		// Bring both pages back together: main workbench underneath and the
+		// settings window on top. This also restores a paired minimize.
+		mainHwnd := win.FindWindowByTitle(config.MainWindowTitle)
+		if mainHwnd != 0 && win.IsMinimized(mainHwnd) {
+			// Restoring a minimized Wails window through WindowShow can race its
+			// WebView2 focus callback. A native restore avoids that race and keeps
+			// the already-rendered workbench state intact.
+			win.ShowWindow(mainHwnd, win.SWRestore)
+		} else if mainHwnd == 0 || !win.IsWindowVisible(mainHwnd) {
+			if err := a.showWailsTranslate(); err != nil {
+				log.Printf("open shortcut restore main failed: %v", err)
+			}
+		}
+		if a.settingsWindowHWND != 0 && win.IsWindow(a.settingsWindowHWND) {
+			win.ShowWindow(a.settingsWindowHWND, win.SWRestore)
+			win.ForceForegroundWindow(a.settingsWindowHWND)
+			log.Printf("open shortcut restored main and focused settings window")
+		}
+		return
+	}
+	a.openTranslate()
+}
+
+// monitorClickOutsideApp minimizes the active PopTrans window when the user
+// clicks outside the app. It detects real mouse presses, not programmatic focus
+// changes, so restoring windows from a hotkey or opening a native dialog cannot
+// trigger a false minimize. When settings is open, clicking outside minimizes
+// both the settings window and the main workbench.
+func (a *App) monitorClickOutsideApp() {
+	ticker := time.NewTicker(35 * time.Millisecond)
+	defer ticker.Stop()
+
+	buttonWasDown := win.IsMouseButtonDown()
+	foreground := win.ForegroundWindowHWND()
+	for range ticker.C {
+		down := win.IsMouseButtonDown()
+		currentForeground := win.ForegroundWindowHWND()
+		if !down {
+			buttonWasDown = false
+			foreground = currentForeground
+			continue
+		}
+		if buttonWasDown {
+			buttonWasDown = true
+			continue
+		}
+		buttonWasDown = true
+		point := win.GetCursorPos()
+		// Let the Windows shell handle taskbar icon clicks itself. Those clicks
+		// toggle between restore and minimize; minimizing here as an "outside
+		// click" makes the shell immediately restore the window again.
+		if isTaskbarPoint(point) {
+			continue
+		}
+		mainHwnd := win.FindWindowByTitle(config.MainWindowTitle)
+		settingsHwnd := win.FindWindowByTitle(config.SettingsWindowTitle)
+
+		if settingsHwnd != 0 && win.IsWindowVisible(settingsHwnd) && !win.IsMinimized(settingsHwnd) && foreground == settingsHwnd {
+			if rect, err := win.GetWindowRect(settingsHwnd); err == nil && rect.Contains(point) {
+				continue
+			}
+			// Clicking the blocked main workbench must keep its warning beep,
+			// not minimize the dialog. Only a truly outside click minimizes both.
+			if mainHwnd != 0 && win.IsWindowVisible(mainHwnd) && !win.IsMinimized(mainHwnd) {
+				if rect, err := win.GetWindowRect(mainHwnd); err == nil && rect.Contains(point) {
+					continue
+				}
+			}
+			win.ShowWindow(settingsHwnd, win.SWMinimize)
+			if mainHwnd != 0 && win.IsWindowVisible(mainHwnd) && !win.IsMinimized(mainHwnd) {
+				win.ShowWindow(mainHwnd, win.SWMinimize)
+			}
+			log.Printf("click outside: minimized settings and main windows")
+			continue
+		}
+
+		if mainHwnd == 0 || !win.IsWindowVisible(mainHwnd) || win.IsMinimized(mainHwnd) || foreground != mainHwnd {
+			continue
+		}
+		rect, err := win.GetWindowRect(mainHwnd)
+		if err != nil || rect.Right-rect.Left < 600 || rect.Contains(point) {
+			continue
+		}
+		win.ShowWindow(mainHwnd, win.SWMinimize)
+		log.Printf("click outside: minimized main window")
+	}
+}
+
+func isTaskbarPoint(point win.Point) bool {
+	for _, className := range []string{"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} {
+		hwnd := win.FindWindowByClass(className)
+		if hwnd == 0 {
+			continue
+		}
+		if rect, err := win.GetWindowRect(hwnd); err == nil && rect.Contains(point) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) showWailsTranslate() error {
@@ -634,12 +836,7 @@ func (a *App) showWailsTranslate() error {
 }
 
 func (a *App) openSettings() {
-	if err := a.showWailsSettings(); err != nil {
-		log.Printf("app show wails settings failed: %v", err)
-		a.setStatus("设置窗口启动失败")
-		return
-	}
-	log.Printf("app show wails settings success")
+	a.openSettingsWindow()
 }
 
 func (a *App) showWailsSettings() error {
@@ -655,6 +852,158 @@ func (a *App) showWailsSettings() error {
 	// 加载动画上，因为没有任何路径去唤醒引擎。
 	log.Printf("app wake ai engine after settings opened")
 	return nil
+}
+
+func (a *App) rejectMainWhileSettingsOpen() bool {
+	if !a.settingsWindowOpen {
+		return false
+	}
+	win.MessageBeepWarning()
+	if a.settingsWindowHWND != 0 && win.IsWindow(a.settingsWindowHWND) {
+		win.ForceForegroundWindow(a.settingsWindowHWND)
+	}
+	log.Printf("main window activation rejected while settings window is open")
+	return true
+}
+
+// openSettingsWindow starts a dedicated translate-ui process whose only job is
+// the settings window. Wails v2 owns one window per process, so a real
+// independent native window requires a second process.
+func (a *App) openSettingsWindow() {
+	if a.settingsWindowOpen {
+		if a.settingsWindowHWND != 0 && win.IsWindow(a.settingsWindowHWND) {
+			win.ForceForegroundWindow(a.settingsWindowHWND)
+			return
+		}
+		return
+	}
+	callbackURL, callbackToken, err := a.ui.CallbackCredentials()
+	if err != nil {
+		log.Printf("open settings window: callback unavailable: %v", err)
+		a.setStatus("设置窗口启动失败")
+		return
+	}
+	exePath, err := win.TrustedExecutable(a.resolveWailsExe(), "translate-ui.exe")
+	if err != nil {
+		log.Printf("open settings window: resolve executable: %v", err)
+		a.setStatus("设置窗口启动失败")
+		return
+	}
+	cmd := exec.Command(exePath, "--settings-window")
+	cmd.Dir = filepath.Dir(exePath)
+	env := config.EnvironmentWith(os.Environ(), "POPTRANS_BASE_DIR", a.baseDir)
+	env = config.EnvironmentWith(env, "POPTRANS_UI_CALLBACK_URL", callbackURL)
+	env = config.EnvironmentWith(env, "POPTRANS_UI_CALLBACK_TOKEN", callbackToken)
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+	if err := cmd.Start(); err != nil {
+		log.Printf("open settings window: start: %v", err)
+		a.setStatus("设置窗口启动失败")
+		return
+	}
+
+	a.settingsWindowOpen = true
+	a.settingsWindowCmd = cmd
+	a.settingsWindowHWND = 0
+	a.settingsWindowMainHWND = 0
+	a.setMainWindowOpen(true)
+	if err := a.applyHotkeySuspension(); err != nil {
+		log.Printf("suspend hotkeys for settings window: %v", err)
+	}
+	go a.ensureBackendReady()
+	log.Printf("settings window process started: pid=%d", cmd.Process.Pid)
+
+	pid := cmd.Process.Pid
+	go func() {
+		err := cmd.Wait()
+		log.Printf("settings window process exited: pid=%d err=%v", pid, err)
+		if a.hwnd != 0 {
+			win.PostMessage(a.hwnd, wmSettingsWindowClosed, 0, 0)
+		}
+	}()
+	go func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			hwnd := win.FindWindowByTitle(config.SettingsWindowTitle)
+			if hwnd != 0 && win.WindowProcessID(hwnd) == uint32(pid) {
+				win.PostMessage(a.hwnd, wmSettingsWindowReady, uintptr(hwnd), uintptr(pid))
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+		}
+		log.Printf("settings window did not appear: pid=%d", pid)
+	}()
+}
+
+func (a *App) handleSettingsWindowReady(hwnd win.HWND, pid uint32) {
+	if !a.settingsWindowOpen || hwnd == 0 || !win.IsWindow(hwnd) {
+		return
+	}
+	if a.settingsWindowCmd == nil || a.settingsWindowCmd.Process == nil ||
+		uint32(a.settingsWindowCmd.Process.Pid) != pid {
+		return
+	}
+	a.settingsWindowHWND = hwnd
+
+	mainHwnd := win.FindWindowByTitle(config.MainWindowTitle)
+	if mainHwnd != 0 && win.IsWindowVisible(mainHwnd) && !win.IsMinimized(mainHwnd) {
+		a.settingsWindowMainHWND = mainHwnd
+		win.SetWindowOwner(hwnd, mainHwnd)
+		// Do not call EnableWindow on the Wails host: restoring focus to a
+		// disabled WebView2 window makes Wails' programmatic Focus fail and exit.
+		// Mouse/keyboard guards plus suspended hotkeys enforce the modal input block.
+		if err := win.InstallModalMouseGuard(mainHwnd, hwnd); err != nil {
+			log.Printf("settings modal mouse guard unavailable: %v", err)
+		}
+	} else {
+		a.settingsWindowMainHWND = 0
+	}
+	win.SetWindowTopMost(hwnd)
+	win.ForceForegroundWindow(hwnd)
+	log.Printf("settings window ready: hwnd=%d owner=%d", hwnd, mainHwnd)
+}
+
+func (a *App) finishSettingsWindowModal() {
+	win.UninstallModalMouseGuard()
+	if mainHwnd := a.settingsWindowMainHWND; mainHwnd != 0 && win.IsWindow(mainHwnd) {
+		win.ForceForegroundWindow(mainHwnd)
+	}
+	settingsHwnd := a.settingsWindowHWND
+	a.settingsWindowHWND = 0
+	if settingsHwnd != 0 && win.IsWindow(settingsHwnd) {
+		win.SetWindowNotTopMost(settingsHwnd)
+		win.SetWindowOwner(settingsHwnd, 0)
+	}
+	a.settingsWindowMainHWND = 0
+	a.settingsWindowCmd = nil
+	a.settingsWindowOpen = false
+	if err := a.applyHotkeySuspension(); err != nil {
+		log.Printf("resume hotkeys after settings window: %v", err)
+		a.pushError("", err.Error())
+	}
+	// If the workbench was hidden before settings opened, let the backend idle
+	// policy run again. If it is still visible, keep the window-open hold.
+	mainHwnd := win.FindWindowByTitle(config.MainWindowTitle)
+	if mainHwnd == 0 || !win.IsWindowVisible(mainHwnd) {
+		a.setMainWindowOpen(false)
+	}
+}
+
+func (a *App) closeSettingsWindowForExit() {
+	if !a.settingsWindowOpen && a.settingsWindowCmd == nil {
+		return
+	}
+	if a.settingsWindowCmd != nil && a.settingsWindowCmd.Process != nil {
+		_ = a.settingsWindowCmd.Process.Kill()
+	}
+	win.UninstallModalMouseGuard()
+	a.settingsWindowHWND = 0
+	a.settingsWindowMainHWND = 0
+	a.settingsWindowCmd = nil
+	a.settingsWindowOpen = false
 }
 
 func (a *App) reloadSettings() {
@@ -673,12 +1022,18 @@ func (a *App) reloadSettings() {
 	threadsChanged := next.CpuThreads != a.cfg.CpuThreads
 	downloadChanged := next.ModelDownloadSource != a.cfg.ModelDownloadSource ||
 		next.ModelDownloadBaseURL != a.cfg.ModelDownloadBaseURL
+	providerChanged := next.TranslationProvider != a.cfg.TranslationProvider ||
+		next.LocalModel != a.cfg.LocalModel ||
+		next.APIBaseURL != a.cfg.APIBaseURL ||
+		next.APIKey != a.cfg.APIKey ||
+		next.APIModel != a.cfg.APIModel
 	if err := a.applySettings(next); err != nil {
 		log.Printf("app apply reloaded settings failed: %v", err)
 		a.pushError("", err.Error())
 		return
 	}
-	if loggingChanged || portChanged || deviceChanged || threadsChanged || (downloadChanged && !config.ModelInstalled(a.baseDir)) {
+	if loggingChanged || portChanged || deviceChanged || threadsChanged || providerChanged ||
+		(downloadChanged && !config.ModelInstalled(a.baseDir)) {
 		go a.restartBackendForConfigChange(portChanged)
 	}
 }
@@ -698,6 +1053,8 @@ func (a *App) applySettings(next config.Config) error {
 		a.cfg.HotkeyDisplay = prev.HotkeyDisplay
 		a.cfg.OcrHotkey = prev.OcrHotkey
 		a.cfg.OcrHotkeyDisplay = prev.OcrHotkeyDisplay
+		a.cfg.MainWindowHotkey = prev.MainWindowHotkey
+		a.cfg.MainWindowHotkeyDisplay = prev.MainWindowHotkeyDisplay
 		a.unregisterHotkeys()
 		if restoreErr := a.registerHotkeys(); restoreErr != nil {
 			log.Printf("app restore previous hotkeys failed (hotkeys unavailable): %v", restoreErr)
@@ -994,11 +1351,13 @@ func (a *App) handleUIDaemonEvent(event int) {
 	switch event {
 	case uidaemon.EventSettingsHidden, uidaemon.EventUIExited:
 		a.setMainWindowOpen(false)
-		// Always post for UI exit too: resumeHotkeys is idempotent and reading
-		// hotkeysSuspended from this callback goroutine would race the window thread.
-		win.PostMessage(a.hwnd, wmSettingsClosed, 0, 0)
+		win.PostMessage(a.hwnd, wmMainWindowHidden, 0, 0)
 	case uidaemon.EventConfigSaved:
-		win.PostMessage(a.hwnd, wmSettingsClosed, 0, 0)
+		win.PostMessage(a.hwnd, wmConfigSaved, 0, 0)
+	case uidaemon.EventOpenSettings:
+		win.PostMessage(a.hwnd, wmOpenSettingsWindow, 0, 0)
+	case uidaemon.EventMinimizeMain:
+		win.PostMessage(a.hwnd, wmMinimizeMainWindow, 0, 0)
 	case uidaemon.EventHotkeyPause:
 		win.PostMessage(a.hwnd, wmHotkeyPause, 0, 0)
 	case uidaemon.EventHotkeyResume:
@@ -1064,6 +1423,10 @@ func mainWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 	case win.WmHotkey:
 		log.Printf("main window proc: hotkey event id=%d", wParam)
+		if int32(wParam) == hotkeyMainWindow {
+			currentApp.handleOpenShortcut()
+			return 0
+		}
 		if currentApp.hotkeysSuspended {
 			log.Printf("main window proc: hotkey ignored while settings ui is open")
 			return 0
@@ -1095,12 +1458,36 @@ func mainWindowProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		log.Printf("tray icon status updated")
 		return 0
-	case wmSettingsClosed:
-		log.Printf("main window proc: ui settings closed")
+	case wmConfigSaved:
+		log.Printf("main window proc: config saved from ui")
 		currentApp.reloadSettings()
-		if err := currentApp.resumeHotkeys(); err != nil {
-			log.Printf("resume hotkeys after wails settings closed: %v", err)
-			currentApp.pushError("", err.Error())
+		return 0
+	case wmMainWindowHidden:
+		log.Printf("main window proc: main ui hidden or exited")
+		if currentApp.settingsWindowOpen {
+			currentApp.closeSettingsWindowForExit()
+			currentApp.finishSettingsWindowModal()
+		}
+		currentApp.setMainWindowOpen(false)
+		return 0
+	case wmOpenSettingsWindow:
+		log.Printf("main window proc: open independent settings window")
+		currentApp.openSettingsWindow()
+		return 0
+	case wmSettingsWindowReady:
+		currentApp.handleSettingsWindowReady(win.HWND(wParam), uint32(lParam))
+		return 0
+	case wmSettingsWindowClosed:
+		log.Printf("main window proc: settings window closed")
+		currentApp.reloadSettings()
+		currentApp.finishSettingsWindowModal()
+		return 0
+	case wmMinimizeMainWindow:
+		if hwnd := win.FindWindowByTitle(config.MainWindowTitle); hwnd != 0 {
+			if win.IsWindowVisible(hwnd) {
+				win.ShowWindow(hwnd, win.SWMinimize)
+				log.Printf("main window proc: main window minimized with settings window")
+			}
 		}
 		return 0
 	case wmHotkeyPause:

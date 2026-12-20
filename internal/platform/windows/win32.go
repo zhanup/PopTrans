@@ -95,6 +95,8 @@ const (
 	SWShowNoActivate = 4
 	SWShow           = 5
 	SWShownormal     = 1
+	SWMinimize       = 6
+	SWRestore        = 9
 	SWPNoSize        = 0x0001
 	SWPNoMove        = 0x0002
 	SWPShowWindow    = 0x0040
@@ -144,7 +146,7 @@ const (
 	LrLoadFromFile = 0x00000010
 	LrDefaultSize  = 0x00000040
 
-	CSDblClks     = 0x0008
+	CSDblClks = 0x0008
 
 	WmApp           = 0x8000
 	WmCommand       = 0x0111
@@ -795,6 +797,13 @@ func sendKeyboardInputs(inputs []Input) error {
 func FindWindowByTitle(title string) HWND {
 	titlePtr, _ := xwindows.UTF16PtrFromString(title)
 	ret, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+	return HWND(ret)
+}
+
+// FindWindowByClass 按窗口类名查找顶层窗口句柄
+func FindWindowByClass(className string) HWND {
+	classPtr, _ := xwindows.UTF16PtrFromString(className)
+	ret, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0)
 	return HWND(ret)
 }
 

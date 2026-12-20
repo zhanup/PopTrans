@@ -68,7 +68,7 @@ curl http://127.0.0.1:8989/health
 | 参数 | 位置 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- | --- |
 | `file` | form-data | file | 是 | 图片文件，`Content-Type` 必须以 `image/` 开头 |
-| `target_lang` | form-data | string | 否 | 目标语言代码或名称；不传时保持中英文自动互译 |
+| `target_lang` | form-data | string | 否 | 目标语言代码或名称；不传时使用设置中的 `target_language`（默认 `auto` 中英文自动互译） |
 
 ### 返回参数
 
@@ -171,7 +171,7 @@ OpenAI Chat Completions 兼容接口。服务会取消息列表中**最后一条
 | `messages[].role` | string | 是 | — | 消息角色，如 `user` / `assistant` / `system` |
 | `messages[].content` | string | 是 | — | 消息内容 |
 | `stream` | bool | 否 | `false` | 是否使用 SSE 流式返回 |
-| `target_lang` | string | 否 | `null` | 目标语言代码或名称；不传时保持中英文自动互译 |
+| `target_lang` | string | 否 | `null` | 目标语言代码或名称；不传时使用设置中的 `target_language`（默认 `auto` 中英文自动互译） |
 
 > 仅最后一条 `user` 消息会被用于翻译；其它消息（含 `system`）当前不参与处理。
 >
@@ -271,7 +271,7 @@ curl -N -X POST http://127.0.0.1:8989/v1/chat/completions \
 
 ## 备注
 
-- 不传 `target_lang` 时，翻译方向仍由输入文本自动判断，保持原有中英文互译行为。
+- 不传 `target_lang` 时，使用设置中的 `target_language`；为 `auto` 时翻译方向由输入文本自动判断，保持原有中英文互译行为。
 - 显式传入 `target_lang` 时，文本会固定翻译为指定语言。
 - 翻译结果带有 LRU 缓存，缓存按“原文 + 目标语言”隔离。
-- 首次调用翻译前，模型可能仍在加载或下载（约 1.13GB），此时相关接口返回 `503`，可先轮询 `/health` 等待 `translator_ready` 为 `true`。
+- 首次调用翻译前，模型可能仍在加载（约 1.13GB），此时相关接口返回 `503`，可先轮询 `/health` 等待 `translator_ready` 为 `true`。本地缺模型时不会自动下载，请先在设置中手动下载/选择模型，或切换为模型 API。

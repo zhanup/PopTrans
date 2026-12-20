@@ -52,11 +52,19 @@ func main() {
 		BackdropType:         wailswindows.Acrylic,
 	}
 	app := wailsui.NewApp(baseDir, launch)
+	windowTitle := config.MainWindowTitle
+	windowWidth := wailsui.MainDefaultWidth
+	windowHeight := wailsui.MainDefaultHeight
+	if launch.SettingsWindow {
+		windowTitle = config.SettingsWindowTitle
+		windowWidth = 920
+		windowHeight = 660
+	}
 
 	err = wails.Run(&options.App{
-		Title:         "选中翻译",
-		Width:         wailsui.MainDefaultWidth,
-		Height:        wailsui.MainDefaultHeight,
+		Title:         windowTitle,
+		Width:         windowWidth,
+		Height:        windowHeight,
 		StartHidden:   true,
 		DisableResize: false,
 		Frameless:     true,

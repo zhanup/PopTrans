@@ -23,17 +23,34 @@ const (
 	ModelSourceCustom      = "custom"
 	DefaultModelDirName    = "Hy-MT3-1.8B-GGUF"
 	DefaultModelFilename   = "Hy-MT3-1.8B-Q4_K_M.gguf"
+	MainWindowTitle        = "选中翻译"
+	SettingsWindowTitle    = "PopTrans 设置"
 )
 
 type Config struct {
-	Hotkey           string `json:"hotkey"`
-	HotkeyDisplay    string `json:"hotkey_display"`
-	OcrEnabled       bool   `json:"ocr_enabled"`
-	OcrHotkey        string `json:"ocr_hotkey"`
-	OcrHotkeyDisplay string `json:"ocr_hotkey_display"`
-	LoggingEnabled   bool   `json:"logging_enabled"`
-	ServerPort       int    `json:"server_port"`
-	Theme            string `json:"theme"`
+	Hotkey        string `json:"hotkey"`
+	HotkeyDisplay string `json:"hotkey_display"`
+	// MainWindowHotkey opens (or returns to) the translation workbench. The
+	// legacy settings_hotkey* keys are migrated on load for existing installs.
+	MainWindowHotkey        string `json:"main_window_hotkey"`
+	MainWindowHotkeyDisplay string `json:"main_window_hotkey_display"`
+	SettingsHotkey          string `json:"settings_hotkey,omitempty"`
+	SettingsHotkeyDisplay   string `json:"settings_hotkey_display,omitempty"`
+	// TargetLanguage is "auto" (the original Chinese/English auto mode) or a
+	// language code supported by the backend.
+	TargetLanguage          string `json:"target_language"`
+	SelectionTargetLanguage string `json:"selection_target_language"`
+	TranslationProvider     string `json:"translation_provider"`
+	LocalModel              string `json:"local_model"`
+	APIBaseURL              string `json:"api_base_url"`
+	APIKey                  string `json:"api_key"`
+	APIModel                string `json:"api_model"`
+	OcrEnabled              bool   `json:"ocr_enabled"`
+	OcrHotkey               string `json:"ocr_hotkey"`
+	OcrHotkeyDisplay        string `json:"ocr_hotkey_display"`
+	LoggingEnabled          bool   `json:"logging_enabled"`
+	ServerPort              int    `json:"server_port"`
+	Theme                   string `json:"theme"`
 	// AccelerationDevice: "auto" | "gpu" | "cpu"
 	AccelerationDevice string `json:"acceleration_device"`
 	// CpuThreads limits llama.cpp worker threads; 0 lets backend auto-detect.
@@ -56,21 +73,30 @@ type Config struct {
 }
 
 var Default = Config{
-	Hotkey:               "<ctrl>+<alt>+q",
-	HotkeyDisplay:        "Ctrl+Alt+Q",
-	OcrEnabled:           false,
-	OcrHotkey:            "<ctrl>+<alt>+e",
-	OcrHotkeyDisplay:     "Ctrl+Alt+E",
-	LoggingEnabled:       false,
-	ServerPort:           DefaultServerPort,
-	Theme:                "system",
-	AccelerationDevice:   "auto",
-	CpuThreads:           0,
-	UIIdleMinutes:        DefaultUIIdleMinutes,
-	AIIdleMinutes:        DefaultAIIdleMinutes,
-	LaunchAtLogin:        false,
-	ModelDownloadSource:  ModelSourceModelScope,
-	ModelDownloadBaseURL: "",
+	Hotkey:                  "<ctrl>+<alt>+q",
+	HotkeyDisplay:           "Ctrl+Alt+Q",
+	MainWindowHotkey:        "<ctrl>+<alt>+s",
+	MainWindowHotkeyDisplay: "Ctrl+Alt+S",
+	TargetLanguage:          "auto",
+	SelectionTargetLanguage: "",
+	TranslationProvider:     "local",
+	LocalModel:              "",
+	APIBaseURL:              "",
+	APIKey:                  "",
+	APIModel:                "",
+	OcrEnabled:              false,
+	OcrHotkey:               "<ctrl>+<alt>+e",
+	OcrHotkeyDisplay:        "Ctrl+Alt+E",
+	LoggingEnabled:          false,
+	ServerPort:              DefaultServerPort,
+	Theme:                   "system",
+	AccelerationDevice:      "auto",
+	CpuThreads:              0,
+	UIIdleMinutes:           DefaultUIIdleMinutes,
+	AIIdleMinutes:           DefaultAIIdleMinutes,
+	LaunchAtLogin:           false,
+	ModelDownloadSource:     ModelSourceModelScope,
+	ModelDownloadBaseURL:    "",
 }
 
 func ResolveBaseDir() string {
@@ -117,6 +143,14 @@ func Load(baseDir string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default, err
 	}
+	if _, ok := rawKeys["main_window_hotkey"]; !ok && cfg.SettingsHotkey != "" {
+		cfg.MainWindowHotkey = cfg.SettingsHotkey
+		cfg.MainWindowHotkeyDisplay = cfg.SettingsHotkeyDisplay
+	}
+	// Legacy keys are read-only compatibility input; the next save writes only
+	// the new main_window_hotkey* fields.
+	cfg.SettingsHotkey = ""
+	cfg.SettingsHotkeyDisplay = ""
 
 	mergeLoadedDefaults(&cfg, rawKeys)
 	return cfg, nil
@@ -155,6 +189,12 @@ func mergeDefaults(cfg *Config) {
 	if cfg.HotkeyDisplay == "" {
 		cfg.HotkeyDisplay = Default.HotkeyDisplay
 	}
+	if cfg.MainWindowHotkey == "" {
+		cfg.MainWindowHotkey = Default.MainWindowHotkey
+	}
+	if cfg.MainWindowHotkeyDisplay == "" {
+		cfg.MainWindowHotkeyDisplay = Default.MainWindowHotkeyDisplay
+	}
 	if cfg.OcrHotkey == "" {
 		cfg.OcrHotkey = Default.OcrHotkey
 	}
@@ -178,6 +218,7 @@ func mergeDefaults(cfg *Config) {
 	}
 	cfg.CpuThreads = clampCpuThreads(cfg.CpuThreads)
 	normalizeDownloadSettings(cfg)
+	normalizeTranslationSettings(cfg)
 }
 
 func mergeLoadedDefaults(cfg *Config, rawKeys map[string]json.RawMessage) {
@@ -202,6 +243,24 @@ func mergeLoadedDefaults(cfg *Config, rawKeys map[string]json.RawMessage) {
 	}
 	cfg.CpuThreads = clampCpuThreads(cfg.CpuThreads)
 	normalizeDownloadSettings(cfg)
+	normalizeTranslationSettings(cfg)
+}
+
+func normalizeTranslationSettings(cfg *Config) {
+	cfg.TargetLanguage = strings.ToLower(strings.TrimSpace(cfg.TargetLanguage))
+	if cfg.TargetLanguage == "" {
+		cfg.TargetLanguage = Default.TargetLanguage
+	}
+	cfg.SelectionTargetLanguage = strings.ToLower(strings.TrimSpace(cfg.SelectionTargetLanguage))
+	provider := strings.ToLower(strings.TrimSpace(cfg.TranslationProvider))
+	if provider != "api" {
+		provider = "local"
+	}
+	cfg.TranslationProvider = provider
+	cfg.LocalModel = strings.Trim(strings.TrimSpace(cfg.LocalModel), "/\\")
+	cfg.APIBaseURL = strings.TrimRight(strings.TrimSpace(cfg.APIBaseURL), "/")
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.APIModel = strings.TrimSpace(cfg.APIModel)
 }
 
 func clampCpuThreads(threads int) int {

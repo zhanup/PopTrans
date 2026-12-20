@@ -12,7 +12,22 @@ from PIL import Image, UnidentifiedImageError
 from backend.ocr_service import OCRService
 from backend.runtime_paths import log_path, settings_path
 from backend.server_config import server_port
-from backend.translator import Translator, normalize_target_language
+from backend.translator import (
+    DEFAULT_MODEL_RELATIVE_PATH,
+    MODEL_FILENAME,
+    MODEL_SIZE_BYTES,
+    Translator,
+    _model_display_name,
+    _read_local_model_setting,
+    _read_translation_provider,
+    active_model_relative_path,
+    normalize_target_language,
+    resolve_local_model_path,
+    scan_installed_models,
+    supported_languages,
+)
+from backend.translator_engine import TranslatorEngine
+from backend.model_download_manager import model_download_manager
 
 
 def configure_logging():
@@ -46,8 +61,8 @@ def configure_logging():
 configure_logging()
 logger = logging.getLogger(__name__)
 
-# 全局单例服务
-translator_engine = Translator()
+# 全局单例服务（按 settings.json 的 translation_provider 选择本地或 API 引擎）
+translator_engine = TranslatorEngine()
 ocr_engine = OCRService()
 
 @asynccontextmanager
@@ -69,13 +84,85 @@ app = FastAPI(title="Translate API", lifespan=lifespan)
 @app.get("/health")
 def health_check():
     """检查模型是否准备就绪"""
+    provider = _current_provider()
     return {
         "status": "ok",
         "translator_ready": translator_engine.ready,
         "translator_status": translator_engine.status,
         "device_info": translator_engine.device_info,
         "ocr_loaded": ocr_engine.is_loaded(),
+        "provider": provider,
+        "model_missing": _current_model_missing(provider),
+        "supported_languages": supported_languages(),
     }
+
+
+def _current_provider() -> str:
+    provider = getattr(translator_engine, "provider", None)
+    if provider in ("local", "api"):
+        return provider
+    return _read_translation_provider()
+
+
+def _current_model_missing(provider: str) -> bool:
+    value = getattr(translator_engine, "model_missing", None)
+    if isinstance(value, bool):
+        return value
+    if provider == "api":
+        # API mode never requires a local GGUF file.
+        return False
+    return resolve_local_model_path(_read_local_model_setting()) is None
+
+
+def _recommended_model_info(installed_models: list) -> dict:
+    installed = next(
+        (
+            item
+            for item in installed_models
+            if item["relative_path"].casefold() == DEFAULT_MODEL_RELATIVE_PATH.casefold()
+        ),
+        None,
+    )
+    size = installed["size"] if installed else MODEL_SIZE_BYTES
+    is_active = (
+        active_model_relative_path() or ""
+    ).casefold() == DEFAULT_MODEL_RELATIVE_PATH.casefold()
+    return {
+        "relative_path": DEFAULT_MODEL_RELATIVE_PATH,
+        "path": DEFAULT_MODEL_RELATIVE_PATH,
+        "name": MODEL_FILENAME,
+        "filename": MODEL_FILENAME,
+        "display_name": _model_display_name(DEFAULT_MODEL_RELATIVE_PATH),
+        "size": size,
+        "size_bytes": size,
+        "active": is_active,
+        "installed": installed is not None,
+    }
+
+
+@app.get("/api/v1/models")
+def list_models():
+    """列出已安装的本地模型、当前选择与显式下载状态。"""
+    installed_models = scan_installed_models()
+    local_model = _read_local_model_setting()
+    selected_path = resolve_local_model_path(local_model)
+    return {
+        "provider": _current_provider(),
+        "models": installed_models,
+        "active_model": active_model_relative_path(),
+        "active_model_exists": selected_path is not None,
+        "local_model": local_model,
+        "local_model_missing": selected_path is None,
+        "recommended_model": _recommended_model_info(installed_models),
+        "download": model_download_manager.snapshot(),
+    }
+
+
+@app.post("/api/v1/models/download")
+def download_recommended_model():
+    """显式开始下载推荐模型；立即返回，进度通过 GET /api/v1/models 轮询。"""
+    started, snapshot = model_download_manager.start()
+    return {"started": bool(started), "download": snapshot}
 
 MAX_UPLOAD_IMAGE_BYTES = 10 * 1024 * 1024
 

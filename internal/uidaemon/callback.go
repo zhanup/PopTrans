@@ -95,6 +95,26 @@ func (s *CallbackServer) Start() (url, token string, err error) {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	}))
+	mux.HandleFunc(EndpointNotifyOpenSettings, s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.onEvent != nil {
+			s.onEvent(EventOpenSettings)
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	}))
+	mux.HandleFunc(EndpointNotifyMinimizeMain, s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if s.onEvent != nil {
+			s.onEvent(EventMinimizeMain)
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	}))
 
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	s.token = token
@@ -167,6 +187,17 @@ func (c *NotifyClient) HotkeyHold(ctx context.Context, paused bool) error {
 // WakeBackend asks the host process to ensure the AI backend is started.
 func (c *NotifyClient) WakeBackend(ctx context.Context) error {
 	return c.post(ctx, EndpointNotifyWakeBackend, map[string]any{"ok": true})
+}
+
+// OpenSettings asks the host to show the independent settings window.
+func (c *NotifyClient) OpenSettings(ctx context.Context) error {
+	return c.post(ctx, EndpointNotifyOpenSettings, map[string]any{"ok": true})
+}
+
+// MinimizeMain asks the host to minimize the main workbench window together
+// with the independent settings window.
+func (c *NotifyClient) MinimizeMain(ctx context.Context) error {
+	return c.post(ctx, EndpointNotifyMinimizeMain, map[string]any{"ok": true})
 }
 
 func (c *NotifyClient) post(ctx context.Context, path string, body any) error {

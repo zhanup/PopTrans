@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,14 +19,15 @@ import (
 	"translate-plugin/internal/backend"
 	"translate-plugin/internal/config"
 	win "translate-plugin/internal/platform/windows"
+	"translate-plugin/internal/translationhistory"
 	"translate-plugin/internal/uidaemon"
 )
 
 const (
 	eventUIState      = "ui:state"
-	MainDefaultWidth  = 480
+	MainDefaultWidth  = 900
 	MainDefaultHeight = 660
-	MainMinWidth      = 400
+	MainMinWidth      = 720
 	MainMinHeight     = 500
 	maxOCRImageBytes  = 10 << 20
 )
@@ -35,15 +37,17 @@ type App struct {
 	baseDir    string
 	supervisor *backend.Supervisor
 
-	daemonMode    bool
-	callbackURL   string
-	callbackToken string
-	notify        *uidaemon.NotifyClient
-	server        *uidaemon.Server
+	daemonMode     bool
+	settingsWindow bool
+	callbackURL    string
+	callbackToken  string
+	notify         *uidaemon.NotifyClient
+	server         *uidaemon.Server
 
 	mu             sync.Mutex
 	client         *backend.Client
 	clientBaseURL  string
+	configPort     int
 	mode           string
 	visible        bool
 	settingsOpen   bool
@@ -73,6 +77,7 @@ type UIState struct {
 	StartupStatus  string         `json:"startup_status"`
 	StartupError   string         `json:"startup_error"`
 	SettingsOpen   bool           `json:"settings_open"`
+	SettingsWindow bool           `json:"settings_window"`
 	Visible        bool           `json:"visible"`
 }
 
@@ -87,6 +92,13 @@ type OCRResult struct {
 	ElapsedMS int64  `json:"elapsed_ms"`
 }
 
+type PickedImage struct {
+	Canceled  bool   `json:"canceled"`
+	FileName  string `json:"file_name,omitempty"`
+	DataURL   string `json:"data_url,omitempty"`
+	ElapsedMS int64  `json:"elapsed_ms"`
+}
+
 type ResultView struct {
 	Source    string `json:"source"`
 	Result    string `json:"result"`
@@ -97,12 +109,13 @@ type ResultView struct {
 
 // LaunchOptions configures translate-ui without passing secrets on the command line.
 type LaunchOptions struct {
-	Daemon        bool
-	Mode          string
-	Visible       bool
-	SettingsOpen  bool
-	CallbackURL   string
-	CallbackToken string
+	Daemon         bool
+	SettingsWindow bool
+	Mode           string
+	Visible        bool
+	SettingsOpen   bool
+	CallbackURL    string
+	CallbackToken  string
 }
 
 // LaunchOptionsFromEnv reads daemon configuration from validated environment variables.
@@ -122,6 +135,11 @@ func LaunchOptionsFromEnv() LaunchOptions {
 func (o *LaunchOptions) ApplyModeArgs(args []string) {
 	for _, arg := range args {
 		switch arg {
+		case "--settings-window":
+			o.SettingsWindow = true
+			o.Mode = "settings"
+			o.Visible = true
+			o.SettingsOpen = false
 		case "--settings":
 			o.Mode = "settings"
 			o.Visible = true
@@ -149,18 +167,20 @@ func NewApp(baseDir string, launch LaunchOptions) *App {
 		mode = "settings"
 	}
 	app := &App{
-		baseDir:       baseDir,
-		client:        client,
-		clientBaseURL: baseURL,
-		supervisor:    backend.NewSupervisor(baseDir, client),
-		daemonMode:    launch.Daemon,
-		mode:          mode,
-		visible:       launch.Visible,
-		settingsOpen:  launch.SettingsOpen,
-		callbackURL:   launch.CallbackURL,
-		callbackToken: launch.CallbackToken,
-		idleTimeout:   cfg.UIIdleTimeout(),
-		startupStatus: "正在启动本地服务...",
+		baseDir:        baseDir,
+		client:         client,
+		clientBaseURL:  baseURL,
+		configPort:     cfg.ServerPort,
+		supervisor:     backend.NewSupervisor(baseDir, client),
+		daemonMode:     launch.Daemon,
+		settingsWindow: launch.SettingsWindow,
+		mode:           mode,
+		visible:        launch.Visible,
+		settingsOpen:   launch.SettingsOpen,
+		callbackURL:    launch.CallbackURL,
+		callbackToken:  launch.CallbackToken,
+		idleTimeout:    cfg.UIIdleTimeout(),
+		startupStatus:  "正在启动本地服务...",
 	}
 
 	if app.callbackURL != "" && app.callbackToken != "" {
@@ -182,6 +202,23 @@ func isLoopbackHTTPURL(raw string) bool {
 
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+
+	if a.settingsWindow {
+		runtime.WindowSetMinSize(ctx, 760, 520)
+		runtime.WindowSetSize(ctx, 920, 660)
+		runtime.WindowCenter(ctx)
+		a.mu.Lock()
+		a.ready = true
+		a.mode = "settings"
+		a.visible = true
+		a.settingsOpen = false
+		a.startupLoading = false
+		a.startupStatus = ""
+		a.startupError = ""
+		a.startupStarted = time.Now()
+		a.mu.Unlock()
+		return
+	}
 
 	if a.daemonMode {
 		a.server = uidaemon.NewServer(a.baseDir, a)
@@ -454,6 +491,12 @@ func (a *App) positionMainWindow() {
 }
 
 func (a *App) Shutdown(ctx context.Context) {
+	if a.settingsWindow {
+		if a.server != nil {
+			a.server.Stop()
+		}
+		return
+	}
 	if a.server != nil {
 		a.server.Stop()
 	}
@@ -474,9 +517,19 @@ func (a *App) State() (UIState, error) {
 	}
 
 	state := UIState{
-		Config: cfg,
-		Mode:   mode,
-		Result: result,
+		Config:         cfg,
+		Mode:           mode,
+		Result:         result,
+		SettingsWindow: a.settingsWindow,
+	}
+	a.mu.Lock()
+	portChanged := a.configPort != cfg.ServerPort
+	if portChanged {
+		a.configPort = cfg.ServerPort
+	}
+	a.mu.Unlock()
+	if portChanged {
+		a.syncBackendClientPort(cfg.ServerPort)
 	}
 	a.mu.Lock()
 	state.StartupLoading = a.startupLoading
@@ -515,6 +568,123 @@ func (a *App) State() (UIState, error) {
 	return state, nil
 }
 
+// PickImage opens a native Windows file dialog owned by the current window.
+// Cancel is a successful empty result, never a window-close event.
+func (a *App) PickImage() (PickedImage, error) {
+	if a.ctx == nil {
+		return PickedImage{}, context.Canceled
+	}
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择要识别的图片",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "图片 (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif"},
+		},
+	})
+	if err != nil {
+		return PickedImage{}, err
+	}
+	if strings.TrimSpace(path) == "" {
+		return PickedImage{Canceled: true}, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return PickedImage{}, err
+	}
+	if info.IsDir() {
+		return PickedImage{}, errors.New("请选择图片文件")
+	}
+	if info.Size() > maxOCRImageBytes {
+		return PickedImage{}, errors.New("图片不能超过 10MB")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return PickedImage{}, err
+	}
+	if len(data) == 0 {
+		return PickedImage{}, errors.New("图片文件为空")
+	}
+	if !isSupportedImageBytes(data) {
+		return PickedImage{}, errors.New("不支持的图片格式，请选择 PNG/JPG/WebP/BMP/GIF")
+	}
+	mime := http.DetectContentType(data)
+	return PickedImage{
+		FileName: filepath.Base(path),
+		DataURL:  "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+	}, nil
+}
+
+// OpenSettingsWindow asks the desktop host to show the independent settings
+// window. The main UI window is disabled by the host until that window closes.
+func (a *App) OpenSettingsWindow() error {
+	if a.settingsWindow {
+		return nil
+	}
+	if a.notify == nil {
+		return errors.New("独立设置窗口需要由 PopTrans 主程序启动")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return a.notify.OpenSettings(ctx)
+}
+
+// CloseSettingsWindow closes only the independent settings window process.
+func (a *App) CloseSettingsWindow() error {
+	if a.ctx == nil {
+		return nil
+	}
+	runtime.Quit(a.ctx)
+	return nil
+}
+
+// MinimizeSettingsWindow minimizes the independent settings window and asks
+// the host to minimize the main workbench at the same time.
+func (a *App) MinimizeSettingsWindow() error {
+	if a.ctx == nil {
+		return nil
+	}
+	runtime.WindowMinimise(a.ctx)
+	if a.notify != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := a.notify.MinimizeMain(ctx); err != nil {
+			log.Printf("notify host minimize main failed: %v", err)
+		}
+	}
+	return nil
+}
+
+// ListTranslationModels returns installed local GGUF files, the active model
+// and the explicit download state for the settings window.
+func (a *App) ListTranslationModels() (backend.ModelCatalog, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return a.backendClient().Models(ctx)
+}
+
+// DownloadRecommendedModel starts the recommended model download only when the
+// user explicitly clicks the button. It never runs as part of startup.
+func (a *App) DownloadRecommendedModel() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return a.backendClient().StartModelDownload(ctx)
+}
+
+func (a *App) ListTranslationHistory() ([]translationhistory.Entry, error) {
+	return translationhistory.List(a.baseDir)
+}
+
+func (a *App) DeleteTranslationHistory(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("missing history id")
+	}
+	return translationhistory.Delete(a.baseDir, id)
+}
+
+func (a *App) ClearTranslationHistory() error {
+	return translationhistory.Clear(a.baseDir)
+}
+
 func (a *App) SaveConfig(cfg config.Config) error {
 	if err := config.ValidateServerPort(cfg.ServerPort); err != nil {
 		return err
@@ -523,6 +693,9 @@ func (a *App) SaveConfig(cfg config.Config) error {
 		return err
 	}
 	a.syncBackendClientPort(cfg.ServerPort)
+	a.mu.Lock()
+	a.configPort = cfg.ServerPort
+	a.mu.Unlock()
 	a.notifyConfigSaved()
 	return nil
 }
@@ -548,9 +721,26 @@ func (a *App) Translate(text string) (TranslateResult, error) {
 		}
 		return TranslateResult{}, err
 	}
+	trimmed := strings.TrimSpace(result)
+	cfg, cfgErr := config.Load(a.baseDir)
+	provider := "local"
+	targetLanguage := "auto"
+	if cfgErr == nil {
+		provider = cfg.TranslationProvider
+		targetLanguage = cfg.TargetLanguage
+	}
+	if _, historyErr := translationhistory.Add(a.baseDir, translationhistory.Entry{
+		Source:         text,
+		Result:         trimmed,
+		Provider:       provider,
+		TargetLanguage: targetLanguage,
+		Mode:           "workbench",
+	}); historyErr != nil {
+		log.Printf("append translation history failed: %v", historyErr)
+	}
 	return TranslateResult{
 		Source:    text,
-		Result:    strings.TrimSpace(result),
+		Result:    trimmed,
 		ElapsedMS: time.Since(startedAt).Milliseconds(),
 	}, nil
 }
@@ -674,7 +864,7 @@ func (a *App) monitorClickOutside(ctx context.Context) {
 	case <-time.After(250 * time.Millisecond):
 	}
 
-	hwnd := win.FindWindowByTitle("选中翻译")
+	hwnd := win.FindWindowByTitle(config.MainWindowTitle)
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -831,7 +1021,7 @@ func (a *App) ShowResult(payload uidaemon.ResultPayload) error {
 		positionResultWindow(a.ctx)
 		runtime.WindowSetSize(a.ctx, 425, 300)
 		runtime.WindowUnminimise(a.ctx)
-		hwnd := win.FindWindowByTitle("选中翻译")
+		hwnd := win.FindWindowByTitle(config.MainWindowTitle)
 		if hwnd != 0 {
 			win.ForceForegroundWindow(hwnd)
 		}
