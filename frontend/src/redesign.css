@@ -190,6 +190,8 @@
 }
 
 .pt-titlebar-title {
+  flex: 0 0 auto;
+  white-space: nowrap;
   color: var(--pt-text);
   font-size: 14px;
   font-weight: 650;
@@ -197,6 +199,8 @@
 }
 
 .pt-titlebar-context {
+  flex: 0 0 auto;
+  white-space: nowrap;
   padding-left: 10px;
   color: var(--pt-faint);
   border-left: 1px solid var(--pt-line);
@@ -2564,12 +2568,25 @@
 }
 
 .pt-download-control {
+  min-width: 0;
+  max-width: min(100%, 460px);
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 9px;
 }
 
+.pt-download-control .pt-row-hint {
+  max-width: 100%;
+  min-width: 0;
+  line-height: 1.45;
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .pt-download-control .pt-btn {
+  flex: 0 0 auto;
   gap: 6px;
   height: 33px;
   padding: 0 12px;

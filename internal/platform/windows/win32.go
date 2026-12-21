@@ -800,13 +800,6 @@ func FindWindowByTitle(title string) HWND {
 	return HWND(ret)
 }
 
-// FindWindowByClass 按窗口类名查找顶层窗口句柄
-func FindWindowByClass(className string) HWND {
-	classPtr, _ := xwindows.UTF16PtrFromString(className)
-	ret, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(classPtr)), 0)
-	return HWND(ret)
-}
-
 // GetWindowRect 返回窗口屏幕坐标矩形
 func GetWindowRect(hwnd HWND) (Rect, error) {
 	var rect Rect

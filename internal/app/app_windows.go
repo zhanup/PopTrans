@@ -205,7 +205,6 @@ func (a *App) Run() error {
 		}()
 	}
 
-	go a.monitorClickOutsideApp()
 	_, err = win.MessageLoop()
 	log.Printf("app message loop exited: %v", err)
 	return err
@@ -382,7 +381,9 @@ func (a *App) ensureBackendReady() {
 	})
 	if err != nil {
 		log.Printf("app ensure backend ready failed: %v", err)
-		a.setStatus("本地 API 启动失败")
+		if ctx.Err() == nil {
+			a.setStatus("本地 API 启动失败")
+		}
 		return
 	}
 
@@ -745,84 +746,6 @@ func (a *App) handleOpenShortcut() {
 	a.openTranslate()
 }
 
-// monitorClickOutsideApp minimizes the active PopTrans window when the user
-// clicks outside the app. It detects real mouse presses, not programmatic focus
-// changes, so restoring windows from a hotkey or opening a native dialog cannot
-// trigger a false minimize. When settings is open, clicking outside minimizes
-// both the settings window and the main workbench.
-func (a *App) monitorClickOutsideApp() {
-	ticker := time.NewTicker(35 * time.Millisecond)
-	defer ticker.Stop()
-
-	buttonWasDown := win.IsMouseButtonDown()
-	foreground := win.ForegroundWindowHWND()
-	for range ticker.C {
-		down := win.IsMouseButtonDown()
-		currentForeground := win.ForegroundWindowHWND()
-		if !down {
-			buttonWasDown = false
-			foreground = currentForeground
-			continue
-		}
-		if buttonWasDown {
-			buttonWasDown = true
-			continue
-		}
-		buttonWasDown = true
-		point := win.GetCursorPos()
-		// Let the Windows shell handle taskbar icon clicks itself. Those clicks
-		// toggle between restore and minimize; minimizing here as an "outside
-		// click" makes the shell immediately restore the window again.
-		if isTaskbarPoint(point) {
-			continue
-		}
-		mainHwnd := win.FindWindowByTitle(config.MainWindowTitle)
-		settingsHwnd := win.FindWindowByTitle(config.SettingsWindowTitle)
-
-		if settingsHwnd != 0 && win.IsWindowVisible(settingsHwnd) && !win.IsMinimized(settingsHwnd) && foreground == settingsHwnd {
-			if rect, err := win.GetWindowRect(settingsHwnd); err == nil && rect.Contains(point) {
-				continue
-			}
-			// Clicking the blocked main workbench must keep its warning beep,
-			// not minimize the dialog. Only a truly outside click minimizes both.
-			if mainHwnd != 0 && win.IsWindowVisible(mainHwnd) && !win.IsMinimized(mainHwnd) {
-				if rect, err := win.GetWindowRect(mainHwnd); err == nil && rect.Contains(point) {
-					continue
-				}
-			}
-			win.ShowWindow(settingsHwnd, win.SWMinimize)
-			if mainHwnd != 0 && win.IsWindowVisible(mainHwnd) && !win.IsMinimized(mainHwnd) {
-				win.ShowWindow(mainHwnd, win.SWMinimize)
-			}
-			log.Printf("click outside: minimized settings and main windows")
-			continue
-		}
-
-		if mainHwnd == 0 || !win.IsWindowVisible(mainHwnd) || win.IsMinimized(mainHwnd) || foreground != mainHwnd {
-			continue
-		}
-		rect, err := win.GetWindowRect(mainHwnd)
-		if err != nil || rect.Right-rect.Left < 600 || rect.Contains(point) {
-			continue
-		}
-		win.ShowWindow(mainHwnd, win.SWMinimize)
-		log.Printf("click outside: minimized main window")
-	}
-}
-
-func isTaskbarPoint(point win.Point) bool {
-	for _, className := range []string{"Shell_TrayWnd", "Shell_SecondaryTrayWnd"} {
-		hwnd := win.FindWindowByClass(className)
-		if hwnd == 0 {
-			continue
-		}
-		if rect, err := win.GetWindowRect(hwnd); err == nil && rect.Contains(point) {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *App) showWailsTranslate() error {
 	go a.ensureBackendReady()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -961,7 +884,6 @@ func (a *App) handleSettingsWindowReady(hwnd win.HWND, pid uint32) {
 	} else {
 		a.settingsWindowMainHWND = 0
 	}
-	win.SetWindowTopMost(hwnd)
 	win.ForceForegroundWindow(hwnd)
 	log.Printf("settings window ready: hwnd=%d owner=%d", hwnd, mainHwnd)
 }
@@ -974,7 +896,6 @@ func (a *App) finishSettingsWindowModal() {
 	settingsHwnd := a.settingsWindowHWND
 	a.settingsWindowHWND = 0
 	if settingsHwnd != 0 && win.IsWindow(settingsHwnd) {
-		win.SetWindowNotTopMost(settingsHwnd)
 		win.SetWindowOwner(settingsHwnd, 0)
 	}
 	a.settingsWindowMainHWND = 0
@@ -1034,7 +955,20 @@ func (a *App) reloadSettings() {
 	}
 	if loggingChanged || portChanged || deviceChanged || threadsChanged || providerChanged ||
 		(downloadChanged && !config.ModelInstalled(a.baseDir)) {
+		// An in-flight ensureBackendReady call may be waiting for the old
+		// supervisor state. Cancel it before the restart invalidates that state,
+		// otherwise it reports a transient failure as a translation error popup.
+		a.cancelStartupWait()
 		go a.restartBackendForConfigChange(portChanged)
+	}
+}
+
+func (a *App) cancelStartupWait() {
+	a.startupCancelMu.Lock()
+	cancel := a.startupCancel
+	a.startupCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -1125,11 +1059,20 @@ func (a *App) restartBackendForConfigChange(portChanged bool) {
 			return a.supervisor.EnsureRunning(ctx, onStatus)
 		}
 	}
-	if err := restart(ctx, func(status string) {
+	onStatus := func(status string) {
 		if status != "" {
 			a.setStatus(status)
 		}
-	}); err != nil {
+	}
+	err := restart(ctx, onStatus)
+	if err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "supervisor") {
+		// The old ensure-backend waiter can lose a narrow race with Stop().
+		// Retry once so a successful config reload never surfaces a false error.
+		log.Printf("config backend restart transient error: %v; retrying once", err)
+		time.Sleep(150 * time.Millisecond)
+		err = a.supervisor.EnsureRunning(ctx, onStatus)
+	}
+	if err != nil {
 		a.setStatus("本地服务重启失败")
 		a.pushError("", err.Error())
 		return

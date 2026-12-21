@@ -35,9 +35,6 @@ const (
 	wmSysKeyDown      = 0x0104
 	wmSysKeyUp        = 0x0105
 	mbIconExclamation = 0x00000030
-	swpNoMove0        = 0x0002
-	swpNoSize         = 0x0001
-	swpShowWindow     = 0x0040
 )
 
 type mouseLLHookStruct struct {
@@ -117,39 +114,6 @@ func SetWindowOwner(child, owner HWND) bool {
 	const gwlpHWNDParent = ^uintptr(7) // -8 sign-extended
 	ret, _, _ := procSetWindowLongPtrW.Call(uintptr(child), gwlpHWNDParent, uintptr(owner))
 	return ret != 0
-}
-
-// SetWindowTopMost places a window in the topmost band without changing its
-// geometry. Used together with the owner relationship while settings are modal.
-func SetWindowTopMost(hwnd HWND) bool {
-	if hwnd == 0 {
-		return false
-	}
-	ret, _, _ := procSetWindowPos.Call(
-		uintptr(hwnd),
-		^uintptr(0), // HWND_TOPMOST (-1)
-		0,
-		0,
-		0,
-		0,
-		uintptr(swpNoMove0|swpNoSize|swpShowWindow),
-	)
-	return ret != 0
-}
-
-func SetWindowNotTopMost(hwnd HWND) {
-	if hwnd == 0 {
-		return
-	}
-	procSetWindowPos.Call(
-		uintptr(hwnd),
-		^uintptr(1), // HWND_NOTOPMOST (-2)
-		0,
-		0,
-		0,
-		0,
-		uintptr(swpNoMove0|swpNoSize|swpShowWindow),
-	)
 }
 
 // MessageBeepWarning plays the Windows exclamation sound for a blocked click.

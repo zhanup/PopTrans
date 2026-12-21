@@ -52,10 +52,12 @@ import {
 import {
   EventsOn,
   WindowCenter,
+  WindowGetSize,
   WindowIsMaximised,
   WindowMinimise,
   WindowSetDarkTheme,
   WindowSetLightTheme,
+  WindowSetMinSize,
   WindowSetSize,
   WindowSetSystemDefaultTheme,
   WindowShow,
@@ -127,6 +129,7 @@ let filePickerPendingTimer = null
 let saveStateHideTimer = null
 let historyEntries = []
 let historyQuery = ""
+let mainWindowSizeGuardRunning = false
 
 const MAX_OCR_IMAGE_BYTES = 10 * 1024 * 1024
 const SETTINGS_TABS = ["appearance", "shortcuts", "language", "models", "startup", "server"]
@@ -288,6 +291,7 @@ function bindStateEvents() {
         closeSettingsDialog({ restoreTheme: false, notifyHost: false })
       }
       updateEngineIndicators()
+      ensureMainWindowUsable()
       return
     }
 
@@ -421,6 +425,48 @@ function previewState() {
   }
 }
 
+// The settings window calls ShowResult for transient errors, which temporarily
+// turns the workbench window into a 425px result popup. If the renderer switches
+// back to the workbench without an accompanying host resize, restore a usable
+// main-window size before the narrow responsive layout can squeeze the page.
+async function ensureMainWindowUsable() {
+  if (mainWindowSizeGuardRunning) return
+  if (
+    state.settings_window ||
+    state.mode === "result" ||
+    state.startup_loading ||
+    !window.runtime?.WindowGetSize ||
+    !window.runtime?.WindowSetSize
+  ) {
+    return
+  }
+  if (!document.querySelector(".pt-app") || document.querySelector(".result-shell")) {
+    return
+  }
+  mainWindowSizeGuardRunning = true
+  try {
+    const size = await WindowGetSize()
+    if (
+      state.settings_window ||
+      state.mode === "result" ||
+      state.startup_loading ||
+      !document.querySelector(".pt-app") ||
+      document.querySelector(".result-shell")
+    ) {
+      return
+    }
+    if (Number(size?.w) < 720 || Number(size?.h) < 500) {
+      WindowSetMinSize(720, 500)
+      WindowSetSize(900, 660)
+      if (window.runtime?.WindowCenter) WindowCenter()
+    }
+  } catch {
+    // A transient runtime error retries on the next main render/focus.
+  } finally {
+    mainWindowSizeGuardRunning = false
+  }
+}
+
 function render(options = {}) {
   if (startupDismissed && state.startup_loading) {
     return
@@ -444,6 +490,7 @@ function render(options = {}) {
   } else {
     renderMainWindow()
     createIcons({ icons, attrs: { "stroke-width": 1.8 } })
+    requestAnimationFrame(ensureMainWindowUsable)
   }
   if (shouldShow) {
     showWindowAfterRender()
@@ -4214,6 +4261,9 @@ function closeSettingsDialog({ restoreTheme = true, notifyHost = true } = {}) {
 }
 
 window.addEventListener("focus", handleWindowFocusAfterPicker)
+window.addEventListener("focus", () => {
+  ensureMainWindowUsable()
+})
 window.addEventListener("dragover", (event) => {
   event.preventDefault()
 })
